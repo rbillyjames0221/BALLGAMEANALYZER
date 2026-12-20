@@ -21,7 +21,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 public final class MainActivity extends Activity {
-    private static final int OPEN=10, SAVE=11, CAMERA=12;
+    private static final int OPEN=10, SAVE=11, CAMERA=12, AUTO_OPEN=13;
     private static final int BG=0xff101820, PANEL=0xff1c2934, LINE=0xff324651, INK=0xffedf5f4, MUTED=0xffa0b5bf, MINT=0xff50dfc2, GOLD=0xffffcf6e;
     private final Handler ui=new Handler(Looper.getMainLooper());
     private final AtomicBoolean cameraPending=new AtomicBoolean();
@@ -49,6 +49,12 @@ public final class MainActivity extends Activity {
     private TextView ballText;
     private Motion.Estimate estimate;
     private FrameSource.Video video;
+    private FrameSource.Video autoVideo;
+    private TextView autoStatus,autoResult;
+    private ImageView autoPreview;
+    private LinearLayout advanced;
+    private int autoGeneration;
+    private AutoAnalyzer.Result lastAuto;
     private FrameSource.Camera camera;
     private Uri videoUri;
     private WheelView viewport;
@@ -97,6 +103,16 @@ public final class MainActivity extends Activity {
         LinearLayout root=vertical();root.setPadding(dp(14),dp(16),dp(14),dp(24));scroll.addView(root);setContentView(scroll);
         TextView title=label("Ball Game Analyzer",26,INK);title.setTypeface(null,Typeface.BOLD);root.addView(title);
         source=label("NO SOURCE  •  OFFLINE",12,MINT);root.addView(source);spacer(root,12);
+        LinearLayout automatic=card(root);
+        automatic.addView(heading("Automatic video analysis"));
+        automatic.addView(label("Choose a recording of the same type of machine. No manual calibration required. Keep the wheel, tube and button visible.",13,MUTED));
+        addRow(automatic,button("Analyze video",this::chooseAuto,true),button("Cancel",this::cancelAuto,false));
+        autoStatus=label("Ready • on-device • first 30 seconds",13,MINT);automatic.addView(autoStatus);
+        autoPreview=new ImageView(this);autoPreview.setAdjustViewBounds(true);autoPreview.setVisibility(View.GONE);automatic.addView(autoPreview,new LinearLayout.LayoutParams(-1,dp(210)));
+        autoResult=label("Your measurements will appear here.",15,INK);automatic.addView(autoResult);
+        Button toggle=button("Advanced settings / manual calibration",()->advanced.setVisibility(advanced.getVisibility()==View.VISIBLE?View.GONE:View.VISIBLE),false);
+        root.addView(toggle,new LinearLayout.LayoutParams(-1,dp(48)));
+        advanced=vertical();advanced.setVisibility(View.GONE);root.addView(advanced);root=advanced;
         addRow(root,button("Import video",this::chooseVideo,true),button("Live camera",this::requestCamera,false),button("Demo",this::startDemo,false));
         LinearLayout preview=card(root);
         guide=label("Wheel calibration",14,MINT);preview.addView(guide);
@@ -131,11 +147,57 @@ public final class MainActivity extends Activity {
         logs.addView(label("CSV includes recorded samples and manually labeled events. No videos are uploaded.",12,MUTED));
     }
     private void setStatus(String s){status.setText(s);}
+    private void chooseAuto(){
+        Intent i=new Intent(Intent.ACTION_OPEN_DOCUMENT);i.setType("video/*");i.addCategory(Intent.CATEGORY_OPENABLE);startActivityForResult(i,AUTO_OPEN);
+    }
+    private void cancelAuto(){
+        autoGeneration++;if(autoVideo!=null){autoVideo.close();autoVideo=null;}
+        if(autoStatus!=null)autoStatus.setText("Analysis stopped.");
+    }
+    private void startAuto(Uri uri){
+        cancelAuto();stopSource();lastAuto=null;
+        final int id=autoGeneration;final AutoAnalyzer analyzer=new AutoAnalyzer();
+        autoStatus.setText("Analyzing video…");autoResult.setText("Finding wheel, button and falling ball…");autoPreview.setVisibility(View.GONE);
+        autoVideo=new FrameSource.Video(this,uri,new FrameSource.Listener(){
+            int n;boolean portrait=true;
+            public void frame(Bitmap bitmap,double seconds,long received,long exposure){
+                try{
+                    if(bitmap.getWidth()>=bitmap.getHeight()){portrait=false;return;}
+                    Bitmap scaled=Bitmap.createScaledBitmap(bitmap,AutoAnalyzer.W,AutoAnalyzer.H,true);
+                    int[] pixels=new int[AutoAnalyzer.W*AutoAnalyzer.H];scaled.getPixels(pixels,0,AutoAnalyzer.W,0,0,AutoAnalyzer.W,AutoAnalyzer.H);
+                    if(scaled!=bitmap)scaled.recycle();
+                    analyzer.add(pixels,seconds);n++;
+                    if(n%15==0)ui.post(()->{if(id==autoGeneration)autoStatus.setText("Analyzing "+fmt(seconds,1)+" s • "+n+" frames");});
+                }finally{bitmap.recycle();}
+            }
+            public void message(String message){
+                if(!message.startsWith("End of recording")){
+                    ui.post(()->{if(id==autoGeneration){autoStatus.setText("Analysis failed");autoResult.setText(message);}});return;
+                }
+                if(!portrait&&n==0){ui.post(()->{if(id==autoGeneration){autoStatus.setText("Unsupported camera orientation");autoResult.setText("Use a portrait recording with the full machine visible.");}});return;}
+                AutoAnalyzer.Result result=analyzer.finish();
+                Bitmap evidence=null;
+                if(Double.isFinite(result.nearWheel)){
+                    android.media.MediaMetadataRetriever retriever=new android.media.MediaMetadataRetriever();
+                    try{retriever.setDataSource(MainActivity.this,uri);evidence=retriever.getFrameAtTime((long)(result.nearWheel*1e6),android.media.MediaMetadataRetriever.OPTION_CLOSEST);}
+                    catch(Exception ignored){}finally{try{retriever.release();}catch(Exception ignored){}}
+                }
+                final Bitmap preview=evidence;
+                ui.post(()->{
+                    if(id!=autoGeneration){if(preview!=null)preview.recycle();return;}
+                    lastAuto=result;autoStatus.setText("Analysis complete • estimates, not verified outcomes");
+                    autoResult.setText(result.summary());
+                    if(preview!=null){autoPreview.setImageBitmap(preview);autoPreview.setVisibility(View.VISIBLE);}
+                });
+            }
+        });autoVideo.startFast();
+    }
     private void chooseVideo(){Intent i=new Intent(Intent.ACTION_OPEN_DOCUMENT);i.setType("video/*");i.addCategory(Intent.CATEGORY_OPENABLE);startActivityForResult(i,OPEN);}
     @Override protected void onActivityResult(int request,int result,Intent data){
         super.onActivityResult(request,result,data);
         if(result!=RESULT_OK||data==null||data.getData()==null)return;
-        if(request==OPEN){videoUri=data.getData();startVideo(false);}
+        if(request==AUTO_OPEN){startAuto(data.getData());return;}
+        if(request==OPEN){cancelAuto();videoUri=data.getData();startVideo(false);}
         if(request==SAVE){
             try(OutputStream out=getContentResolver().openOutputStream(data.getData(),"w")){
                 if(out==null)throw new IllegalStateException("No writable file");
@@ -186,12 +248,12 @@ public final class MainActivity extends Activity {
         else if(request==CAMERA)setStatus("Camera permission denied. Video import remains available.");
     }
     private void startCamera(){
-        resetSource(false);live=true;source.setText("REAR CAMERA  •  LIVE");playButton.setText("Freeze");
+        cancelAuto();resetSource(false);live=true;source.setText("REAR CAMERA  •  LIVE");playButton.setText("Freeze");
         setStatus("Hold phone steady. Tap Calibrate to freeze and select wheel points.");
         camera=new FrameSource.Camera(this,listener(generation,true));camera.start();
     }
     private void startDemo(){
-        resetSource(false);demo=true;demoPlay=true;demoStart=SystemClock.elapsedRealtimeNanos();
+        cancelAuto();resetSource(false);demo=true;demoPlay=true;demoStart=SystemClock.elapsedRealtimeNanos();
         source.setText("SIMULATED DEMO  •  NOT MACHINE DATA");setStatus("Synthetic wheel: 36 RPM, simulated marker. Enter timing values to explore.");
         playButton.setText("Freeze");ui.post(demoTicker);
     }
@@ -413,7 +475,7 @@ public final class MainActivity extends Activity {
     private static double number(EditText e){try{double n=Double.parseDouble(e.getText().toString());return Double.isFinite(n)&&n>=0?n:Double.NaN;}catch(Exception ex){return Double.NaN;}}
     private static String fmt(double value,int digits){return String.format(Locale.US,"%."+digits+"f",value);}
     @Override protected void onPause(){super.onPause();if(video!=null){video.pause();playButton.setText("Play / track");}if(live){stopSource();source.setText("CAMERA STOPPED");setStatus("Open camera again to resume.");}if(demo)frozen=true;}
-    @Override protected void onDestroy(){stopSource();if(image!=null)image.recycle();if(tone!=null)tone.release();super.onDestroy();}
+    @Override protected void onDestroy(){cancelAuto();stopSource();if(image!=null)image.recycle();if(tone!=null)tone.release();super.onDestroy();}
     private final class WheelView extends View {
         private final Paint paint=new Paint(Paint.ANTI_ALIAS_FLAG|Paint.FILTER_BITMAP_FLAG);
         private final RectF bounds=new RectF();

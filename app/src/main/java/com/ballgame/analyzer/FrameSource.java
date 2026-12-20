@@ -33,11 +33,13 @@ final class FrameSource {
         private final Uri uri;
         private final Listener listener;
         private volatile boolean closed, playing;
+        private boolean fast;
         private int steps;
         private final Object gate=new Object();
         private Thread thread;
         Video(Context c,Uri u,Listener l){context=c;uri=u;listener=l;}
         void start(){thread=new Thread(this::run,"video-decoder");thread.start();}
+        void startFast(){fast=true;playing=true;start();}
         void play(){synchronized(gate){playing=true;steps=0;gate.notifyAll();}}
         void pause(){synchronized(gate){playing=false;steps=0;}}
         void step(){synchronized(gate){playing=false;steps=Math.min(1,steps+1);gate.notifyAll();}}
@@ -67,7 +69,7 @@ final class FrameSource {
                 decoder=MediaCodec.createDecoderByType(mime);
                 decoder.configure(format,null,null,0);decoder.start();
                 MediaCodec.BufferInfo info=new MediaCodec.BufferInfo();
-                boolean inputDone=false,outputDone=false;long previous=-1;int invalid=0;
+                boolean inputDone=false,outputDone=false;long previous=-1,firstPts=Long.MIN_VALUE;int invalid=0;
                 while(!closed&&!outputDone){
                     if(!inputDone){
                         int index=decoder.dequeueInputBuffer(10000);
@@ -93,10 +95,12 @@ final class FrameSource {
                             }
                         }finally{decoder.releaseOutputBuffer(index,false);}
                         if(bmp!=null){
+                            if(firstPts==Long.MIN_VALUE)firstPts=pts;
+                            if(fast&&pts-firstPts>30_000_000L){bmp.recycle();break;}
                             listener.frame(bmp,pts/1e6,SystemClock.elapsedRealtimeNanos(),0);
                             long interval=previous<0?33:Math.max(1,(pts-previous)/1000);
                             previous=pts;
-                            if(!waitAfterFrame(interval))break;
+                            if(!fast&&!waitAfterFrame(interval))break;
                         }
                     }
                 }
