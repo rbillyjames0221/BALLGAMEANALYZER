@@ -1,0 +1,425 @@
+package com.ballgame.analyzer;
+
+import android.Manifest;
+import android.app.Activity;
+import android.content.Intent;
+import android.content.pm.PackageManager;
+import android.graphics.*;
+import android.graphics.drawable.GradientDrawable;
+import android.media.AudioManager;
+import android.media.ToneGenerator;
+import android.net.Uri;
+import android.os.*;
+import android.text.InputType;
+import android.view.*;
+import android.widget.*;
+import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
+import java.util.*;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+
+public final class MainActivity extends Activity {
+    private static final int OPEN=10, SAVE=11, CAMERA=12;
+    private static final int BG=0xff101820, PANEL=0xff1c2934, LINE=0xff324651, INK=0xffedf5f4, MUTED=0xffa0b5bf, MINT=0xff50dfc2, GOLD=0xffffcf6e;
+    private final Handler ui=new Handler(Looper.getMainLooper());
+    private final AtomicBoolean cameraPending=new AtomicBoolean();
+    private final Motion.Estimator estimator=new Motion.Estimator();
+    private final Motion.Delays delays=new Motion.Delays();
+    private final ArrayList<float[]> taps=new ArrayList<>();
+    private final StringBuilder csv=new StringBuilder("session,source,kind,time_s,angle_deg,rpm,tracking_quality,fit_residual_deg,delay_s,predicted_wait_s,uncertainty_s,ball_x,ball_y,ball_match,note\n");
+    private int generation,sessionNo,csvRows,calStage=-1, sourceWidth,sourceHeight, ballStage=-1;
+    private boolean live,demo,frozen,demoPlay, cuesArmed=false, awaitingOutcome;
+    private long demoStart, lastCueNanos;
+    private double cueAngle=Double.NaN;
+    private boolean cueAngleUsable;
+    private double timestamp,press=Double.NaN,release=Double.NaN,dropAngle,markerAngle=Double.NaN,previousWait=Double.NaN;
+    private Bitmap image;
+    private Motion.Wheel wheel;
+    private Motion.Tracker tracker;
+    private Motion.BallTracker ballTracker;
+    private Motion.BallMatch ballMatch;
+    private float ballX,ballY;
+    private double lastBallX,lastBallY,lastBallTime=Double.NaN;
+    private final ArrayDeque<float[]> ballTrail=new ArrayDeque<>();
+    private TextView ballText;
+    private Motion.Estimate estimate;
+    private FrameSource.Video video;
+    private FrameSource.Camera camera;
+    private Uri videoUri;
+    private WheelView viewport;
+    private TextView source,status,frameText,rpmText,phaseText,qualityText,windowText,waitText,detail,history,guide;
+    private EditText delayInput, deviationInput, reactionInput, widthInput, extraInput;
+    private Switch cueSwitch;
+    private Button playButton;
+    private ToneGenerator tone;
+    private final Runnable demoTicker=new Runnable(){
+        @Override public void run(){
+            if(!demo)return;
+            if(demoPlay&&!frozen){
+                double t=(SystemClock.elapsedRealtimeNanos()-demoStart)/1e9;
+                Bitmap bm=demoFrame(t);
+                if(tracker==null)configureDemo(bm,t);
+                onFrame(bm,t,SystemClock.elapsedRealtimeNanos(),SystemClock.elapsedRealtimeNanos());
+            }
+            ui.postDelayed(this,33);
+        }
+    };
+    @Override public void onCreate(Bundle saved){
+        super.onCreate(saved);getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        buildUi();setStatus("Import a video or open the rear camera. Try Demo to test the workflow.");
+        restoreDelays();
+    }
+    private int dp(float x){return Math.round(x*getResources().getDisplayMetrics().density);}
+    private GradientDrawable shape(int color,int round){GradientDrawable d=new GradientDrawable();d.setColor(color);d.setCornerRadius(dp(round));return d;}
+    private TextView label(String v,int size,int color){TextView t=new TextView(this);t.setText(v);t.setTextSize(size);t.setTextColor(color);return t;}
+    private TextView heading(String v){TextView t=label(v,17,INK);t.setTypeface(null,Typeface.BOLD);return t;}
+    private LinearLayout vertical(){LinearLayout l=new LinearLayout(this);l.setOrientation(LinearLayout.VERTICAL);return l;}
+    private LinearLayout horizontal(){LinearLayout l=new LinearLayout(this);l.setOrientation(LinearLayout.HORIZONTAL);l.setGravity(Gravity.CENTER_VERTICAL);return l;}
+    private void spacer(LinearLayout l,int size){View v=new View(this);l.addView(v,new LinearLayout.LayoutParams(1,dp(size)));}
+    private LinearLayout card(LinearLayout root){LinearLayout l=vertical();l.setBackground(shape(PANEL,16));l.setPadding(dp(14),dp(12),dp(14),dp(12));LinearLayout.LayoutParams p=new LinearLayout.LayoutParams(-1,-2);p.bottomMargin=dp(12);root.addView(l,p);return l;}
+    private Button button(String text,Runnable action,boolean primary){
+        Button b=new Button(this);b.setText(text);b.setAllCaps(false);b.setTextSize(13);b.setTextColor(primary?BG:INK);b.setBackground(shape(primary?MINT:LINE,10));b.setMinHeight(dp(44));b.setPadding(dp(7),dp(7),dp(7),dp(7));b.setOnClickListener(v->action.run());return b;
+    }
+    private void addButton(LinearLayout r,Button b){LinearLayout.LayoutParams p=new LinearLayout.LayoutParams(0,dp(46),1);p.setMargins(dp(3),dp(4),dp(3),dp(4));r.addView(b,p);}
+    private void addRow(LinearLayout l,Button... buttons){LinearLayout r=horizontal();for(Button b:buttons)addButton(r,b);l.addView(r);}
+    private TextView metric(LinearLayout row,String caption){LinearLayout c=vertical();c.setPadding(dp(4),dp(7),dp(4),dp(7));row.addView(c,new LinearLayout.LayoutParams(0,-2,1));c.addView(label(caption,12,MUTED));TextView value=label("—",20,INK);value.setTypeface(null,Typeface.BOLD);c.addView(value);return value;}
+    private EditText field(LinearLayout p,String title,String initial){
+        LinearLayout l=vertical();LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(0,-2,1);lp.setMargins(dp(3),0,dp(3),0);p.addView(l,lp);l.addView(label(title,12,MUTED));
+        EditText e=new EditText(this);e.setSingleLine(true);e.setTextSize(15);e.setTextColor(INK);e.setHintTextColor(MUTED);e.setHint("Required");e.setInputType(InputType.TYPE_CLASS_NUMBER|InputType.TYPE_NUMBER_FLAG_DECIMAL);e.setText(initial);l.addView(e);return e;
+    }
+    private void buildUi(){
+        ScrollView scroll=new ScrollView(this);scroll.setFillViewport(true);scroll.setBackgroundColor(BG);
+        LinearLayout root=vertical();root.setPadding(dp(14),dp(16),dp(14),dp(24));scroll.addView(root);setContentView(scroll);
+        TextView title=label("Ball Game Analyzer",26,INK);title.setTypeface(null,Typeface.BOLD);root.addView(title);
+        source=label("NO SOURCE  •  OFFLINE",12,MINT);root.addView(source);spacer(root,12);
+        addRow(root,button("Import video",this::chooseVideo,true),button("Live camera",this::requestCamera,false),button("Demo",this::startDemo,false));
+        LinearLayout preview=card(root);
+        guide=label("Wheel calibration",14,MINT);preview.addView(guide);
+        viewport=new WheelView();preview.addView(viewport,new LinearLayout.LayoutParams(-1,dp(310)));
+        frameText=label("No frame",12,MUTED);preview.addView(frameText);
+        addRow(preview,button("Calibrate",this::startCalibration,true),button("Cancel / reset",this::resetCalibration,false));
+        playButton=button("Play / track",this::togglePlay,true);
+        addRow(preview,playButton,button("Next frame",this::stepFrame,false),button("Rewind",this::rewind,false));
+        addRow(preview,button("Track ball (beta)",this::calibrateBall,false),button("Clear ball",this::clearBall,false));
+        ballText=label("Optional ball tracking not calibrated.",12,MUTED);preview.addView(ballText);
+        status=label("",13,MUTED);preview.addView(status);
+        LinearLayout measurements=card(root);measurements.addView(heading("Wheel motion"));
+        LinearLayout r=horizontal();rpmText=metric(r,"Wheel speed");phaseText=metric(r,"Marker angle");qualityText=metric(r,"Match quality");measurements.addView(r);
+        detail=label("Waiting for calibrated motion.",13,MUTED);measurements.addView(detail);
+        LinearLayout predict=card(root);predict.addView(heading("Timing estimate"));
+        waitText=label("—",32,MINT);waitText.setTypeface(null,Typeface.BOLD);predict.addView(waitText);
+        windowText=label("Calibrate and enter a measured press-to-contact delay.",13,MUTED);predict.addView(windowText);
+        TextView warning=label("Model estimate only. Ball bounce, changes in speed, and machine-controlled outcomes can invalidate it. Not a win probability.",12,GOLD);predict.addView(warning);
+        LinearLayout config=card(root);config.addView(heading("Timing calibration"));
+        config.addView(label("Pause a recording, then mark the press and first wheel contact in successive frames. Repeat with different trials.",13,MUTED));
+        addRow(config,button("Mark press",()->mark("press"),false),button("Mark release",()->mark("release"),false),button("Mark contact",()->mark("contact"),true));
+        LinearLayout row=horizontal();delayInput=field(row,"Press → contact (ms)","");deviationInput=field(row,"Delay uncertainty (ms)","");config.addView(row);
+        row=horizontal();reactionInput=field(row,"Reaction lead (ms)","0");widthInput=field(row,"Hole half-width (°)","5");extraInput=field(row,"Extra camera lag (ms)","0");config.addView(row);
+        config.addView(label("Use measured delay variation; set half-width to half of the wheel angle over which the ball can enter the hole. Extra lag covers unmeasured processing / cue lag.",12,MUTED));
+        cueSwitch=new Switch(this);cueSwitch.setText("Enable audio/vibration cue (live only)");cueSwitch.setTextColor(INK);cueSwitch.setChecked(false);config.addView(cueSwitch);
+        cueSwitch.setOnCheckedChangeListener((b,c)->{cuesArmed=c;previousWait=Double.NaN;});
+        LinearLayout logs=card(root);logs.addView(heading("Trial log"));
+        history=label("No measured trials yet.",13,MUTED);logs.addView(history);
+        addRow(logs,button("Jackpot observed",()->outcome(true),false),button("Other outcome",()->outcome(false),false));
+        addRow(logs,button("Export CSV",this::exportCsv,true),button("Clear trials",this::clearTrials,false));
+        logs.addView(label("CSV includes recorded samples and manually labeled events. No videos are uploaded.",12,MUTED));
+    }
+    private void setStatus(String s){status.setText(s);}
+    private void chooseVideo(){Intent i=new Intent(Intent.ACTION_OPEN_DOCUMENT);i.setType("video/*");i.addCategory(Intent.CATEGORY_OPENABLE);startActivityForResult(i,OPEN);}
+    @Override protected void onActivityResult(int request,int result,Intent data){
+        super.onActivityResult(request,result,data);
+        if(result!=RESULT_OK||data==null||data.getData()==null)return;
+        if(request==OPEN){videoUri=data.getData();startVideo(false);}
+        if(request==SAVE){
+            try(OutputStream out=getContentResolver().openOutputStream(data.getData(),"w")){
+                if(out==null)throw new IllegalStateException("No writable file");
+                out.write(csv.toString().getBytes(StandardCharsets.UTF_8));setStatus("CSV exported.");
+            }catch(Exception e){setStatus("Export failed: "+e.getMessage());}
+        }
+    }
+    private void exportCsv(){Intent i=new Intent(Intent.ACTION_CREATE_DOCUMENT);i.setType("text/csv");i.addCategory(Intent.CATEGORY_OPENABLE);i.putExtra(Intent.EXTRA_TITLE,"ball-game-analysis.csv");startActivityForResult(i,SAVE);}
+    private void stopSource(){
+        generation++;demo=false;demoPlay=false;live=false;frozen=false;ui.removeCallbacks(demoTicker);
+        if(video!=null){video.close();video=null;}if(camera!=null){camera.close();camera=null;}
+        previousWait=Double.NaN;estimator.clear();estimate=null;
+    }
+    private void resetSource(boolean keep){
+        cueAngle=Double.NaN;
+        stopSource();clearBall();sessionNo++;press=release=Double.NaN;awaitingOutcome=false;markerAngle=Double.NaN;timestamp=0;
+        if(!keep){wheel=null;tracker=null;sourceWidth=0;sourceHeight=0;taps.clear();calStage=-1;}
+        if(image!=null){image.recycle();image=null;}viewport.invalidate();
+        updateMetrics(null,null,0);guide.setText(keep&&tracker!=null?"Calibration retained":"Calibrate wheel geometry");
+    }
+    private FrameSource.Listener listener(int id, boolean isLive){
+        return new FrameSource.Listener(){
+            public void frame(Bitmap bitmap,double seconds,long received,long exposure){
+                if(isLive&&!cameraPending.compareAndSet(false,true)){bitmap.recycle();return;}
+                CountDownLatch finished=new CountDownLatch(1);
+                ui.post(()->{
+                    try{if(id==generation)onFrame(bitmap,seconds,received,exposure);else bitmap.recycle();}
+                    finally{if(isLive)cameraPending.set(false);finished.countDown();}
+                });
+                if(!isLive)try{finished.await(2,TimeUnit.SECONDS);}catch(InterruptedException ignored){Thread.currentThread().interrupt();}
+            }
+            public void message(String s){ui.post(()->{if(id==generation){setStatus(s);playButton.setText("Play / track");}});}
+        };
+    }
+    private void startVideo(boolean keep){
+        if(videoUri==null)return;
+        resetSource(keep);source.setText("RECORDING  •  ON-DEVICE");playButton.setText("Play / track");
+        setStatus("Opening video. First decoded frame will pause for calibration.");
+        video=new FrameSource.Video(this,videoUri,listener(generation,false));video.start();
+    }
+    private void requestCamera(){
+        if(checkSelfPermission(Manifest.permission.CAMERA)!=PackageManager.PERMISSION_GRANTED){requestPermissions(new String[]{Manifest.permission.CAMERA},CAMERA);return;}startCamera();
+    }
+    @Override public void onRequestPermissionsResult(int request,String[] permissions,int[] results){
+        super.onRequestPermissionsResult(request,permissions,results);
+        if(request==CAMERA&&results.length>0&&results[0]==PackageManager.PERMISSION_GRANTED)startCamera();
+        else if(request==CAMERA)setStatus("Camera permission denied. Video import remains available.");
+    }
+    private void startCamera(){
+        resetSource(false);live=true;source.setText("REAR CAMERA  •  LIVE");playButton.setText("Freeze");
+        setStatus("Hold phone steady. Tap Calibrate to freeze and select wheel points.");
+        camera=new FrameSource.Camera(this,listener(generation,true));camera.start();
+    }
+    private void startDemo(){
+        resetSource(false);demo=true;demoPlay=true;demoStart=SystemClock.elapsedRealtimeNanos();
+        source.setText("SIMULATED DEMO  •  NOT MACHINE DATA");setStatus("Synthetic wheel: 36 RPM, simulated marker. Enter timing values to explore.");
+        playButton.setText("Freeze");ui.post(demoTicker);
+    }
+    private Bitmap demoFrame(double t){
+        Bitmap b=Bitmap.createBitmap(540,540,Bitmap.Config.ARGB_8888);Canvas c=new Canvas(b);c.drawColor(0xff14202c);
+        Paint p=new Paint(Paint.ANTI_ALIAS_FLAG);p.setColor(0xff293c4c);c.drawCircle(270,270,235,p);p.setColor(0xff3a5366);c.drawCircle(270,270,215,p);
+        double a=t*Motion.TAU*.6;
+        for(int i=0;i<12;i++){double x=a+i*Motion.TAU/12;float px=(float)(270+190*Math.cos(x)),py=(float)(270+190*Math.sin(x));p.setColor(i==0?GOLD:0xff0e1720);c.drawCircle(px,py,21,p);p.setColor(i==0?0xff593900:MUTED);p.setTextSize(14);p.setTextAlign(Paint.Align.CENTER);c.drawText(i==0?"JP":Integer.toString(i*10),px,py+5,p);}
+        p.setColor(INK);p.setTextSize(18);c.drawText("SYNTHETIC TEST",270,270,p);return b;
+    }
+    private void configureDemo(Bitmap bm,double t){
+        wheel=new Motion.Wheel(.5,.5,190/540.0,0,0,190/540.0);dropAngle=3*Math.PI/2;
+        tracker=new Motion.Tracker(wheel,pixels(bm),Motion.wrap(t*Motion.TAU*.6));
+        guide.setText("Demo geometry is pre-calibrated");
+    }
+    private void togglePlay(){
+        if(calStage>=0||ballStage>=0){setStatus("Finish calibration or cancel it first.");return;}
+        if(video!=null){if(video.playing()){video.pause();playButton.setText("Play / track");}else{video.play();playButton.setText("Pause");}}
+        else if(live||demo){frozen=!frozen;estimator.clear();estimate=null;previousWait=Double.NaN;playButton.setText(frozen?"Resume tracking":"Freeze");}
+        else setStatus("Choose a video, camera, or demo first.");
+    }
+    private void stepFrame(){if(video==null){setStatus("Frame stepping is for recorded video.");return;}if(calStage>=0||ballStage>=0){setStatus("Complete calibration first.");return;}video.step();playButton.setText("Play / track");}
+    private void rewind(){if(video!=null)startVideo(true);else if(demo)startDemo();else setStatus("Rewind is available for recordings.");}
+    private void startCalibration(){
+        cueAngle=Double.NaN;
+        if(image==null){setStatus("Load a frame first.");return;}
+        ballStage=-1;
+        if(video!=null)video.pause();frozen=true;playButton.setText("Play / track");
+        taps.clear();calStage=0;wheel=null;tracker=null;estimator.clear();estimate=null;markerAngle=Double.NaN;previousWait=Double.NaN;instruction();viewport.invalidate();
+    }
+    private void resetCalibration(){
+        cueAngle=Double.NaN;
+        taps.clear();calStage=-1;ballStage=-1;wheel=null;tracker=null;estimator.clear();estimate=null;markerAngle=Double.NaN;previousWait=Double.NaN;
+        frozen=false;guide.setText("Calibration cleared");updateMetrics(null,null,0);viewport.invalidate();
+    }
+    private void instruction(){
+        String[] names={"1/5  Tap center of the rotating wheel","2/5  Tap hole-center ring at the rightmost axis","3/5  Tap hole-center ring at the bottom axis","4/5  Tap where the falling ball reaches the ring","5/5  Tap the center of a distinct jackpot marker"};
+        guide.setText(names[calStage]);setStatus("Select accurately on the frozen image. Keep camera fixed after calibration.");
+    }
+    private void tap(float x,float y){
+        if(ballStage>=0){
+            if(ballStage==0){ballX=x;ballY=y;ballStage=1;guide.setText("Ball 2/2  Tap the visible outer edge of the ball");viewport.invalidate();return;}
+            double radius=Math.hypot((x-ballX)*image.getWidth(),(y-ballY)*image.getHeight());
+            try{
+                ballTracker=new Motion.BallTracker(pixels(image),ballX,ballY,radius/image.getWidth(),radius/image.getHeight());
+                ballStage=-1;guide.setText("Ball appearance calibrated");setStatus("Resume tracking. Ball may be lost after occlusion; recalibrate if needed.");ballText.setText("Ball template ready");
+            }catch(Exception e){setStatus(e.getMessage());}
+            viewport.invalidate();return;
+        }
+        if(calStage<0)return;
+        taps.add(new float[]{x,y});calStage++;
+        if(calStage==3){
+            float[] c=taps.get(0),a=taps.get(1),b=taps.get(2);
+            try{wheel=new Motion.Wheel(c[0],c[1],a[0]-c[0],a[1]-c[1],b[0]-c[0],b[1]-c[1]);}
+            catch(Exception e){taps.clear();calStage=0;guide.setText("Invalid axes: start over");setStatus(e.getMessage());viewport.invalidate();return;}
+        }
+        if(calStage==4)dropAngle=wheel.angle(x,y);
+        if(calStage==5){
+            try{
+                markerAngle=wheel.angle(x,y);tracker=new Motion.Tracker(wheel,pixels(image),markerAngle);sourceWidth=image.getWidth();sourceHeight=image.getHeight();
+                calStage=-1;guide.setText("Calibrated  •  fixed camera recommended");
+                setStatus("Resume playback/tracking. Distinct marker colors and a clear wheel improve accuracy.");
+                playButton.setText("Resume tracking");
+            }catch(Exception e){taps.remove(taps.size()-1);calStage=4;setStatus(e.getMessage());}
+        }else instruction();
+        viewport.invalidate();
+    }
+    private void calibrateBall(){
+        if(image==null||calStage>=0){setStatus("Load a frame and finish wheel calibration first.");return;}
+        if(video!=null)video.pause();frozen=true;clearBall();ballStage=0;
+        guide.setText("Ball 1/2  Tap center of visible falling ball");playButton.setText("Resume tracking");viewport.invalidate();
+    }
+    private void clearBall(){
+        ballStage=-1;ballTracker=null;ballMatch=null;lastBallTime=Double.NaN;ballTrail.clear();
+        if(ballText!=null)ballText.setText("Optional ball tracking not calibrated.");
+        if(viewport!=null)viewport.invalidate();
+    }
+    private void updateBall(Motion.Pixels pixels,double t,Bitmap b){
+        if(ballTracker==null)return;
+        ballMatch=ballTracker.detect(pixels);
+        if(ballMatch.quality<.35){lastBallTime=Double.NaN;ballTrail.clear();ballText.setText("Ball lost / ambiguous — recalibrate when visible.");return;}
+        double speed=Double.NaN;
+        if(t>lastBallTime)speed=Math.hypot((ballMatch.x-lastBallX)*b.getWidth(),(ballMatch.y-lastBallY)*b.getHeight())/(t-lastBallTime);
+        lastBallX=ballMatch.x;lastBallY=ballMatch.y;lastBallTime=t;
+        ballTrail.add(new float[]{(float)ballMatch.x,(float)ballMatch.y});
+        while(ballTrail.size()>24)ballTrail.removeFirst();
+        ballText.setText("Ball: "+(Double.isFinite(speed)?fmt(speed,0)+" px/s":"measuring")+"  •  match "+fmt(ballMatch.quality*100,0)+"%  •  scaled image");
+    }
+    private Motion.Pixels pixels(Bitmap b){
+        final int w=b.getWidth(),h=b.getHeight();final int[] arr=new int[w*h];b.getPixels(arr,0,w,0,0,w,h);
+        return (x,y)->x<0||y<0||x>=1||y>=1?-1:arr[Math.min(h-1,(int)(y*h))*w+Math.min(w-1,(int)(x*w))]&0xffffff;
+    }
+    private void onFrame(Bitmap b,double t,long received,long exposure){
+        cueAngle=Double.NaN;
+        if(((live||demo)&&frozen)||calStage>=0||ballStage>=0){b.recycle();return;}
+        if(image!=null)image.recycle();image=b;timestamp=t;
+        frameText.setText(String.format(Locale.US,"%s  •  %d × %d",live?"Camera timestamp "+fmt(t,3):"Frame time "+fmt(t,3)+" s",b.getWidth(),b.getHeight()));
+        double age=0; boolean knownLatency=true;
+        if(live){
+            long now=SystemClock.elapsedRealtimeNanos();
+            knownLatency=exposure>0&&now>=exposure;
+            age=(now-(knownLatency?exposure:received))/1e9;
+        }
+        Motion.Match m=null;Motion.Prediction prediction=null;
+        Motion.Pixels framePixels=(tracker!=null||ballTracker!=null)?pixels(b):null;
+        updateBall(framePixels,t,b);
+        if(tracker!=null&&calStage<0){
+            if(sourceWidth!=0&&(sourceWidth!=b.getWidth()||sourceHeight!=b.getHeight())){
+                resetCalibration();setStatus("Frame dimensions changed: calibrate again.");
+            }else{
+                m=tracker.detect(framePixels);markerAngle=m.quality>=.25?m.angle:Double.NaN;
+                estimate=estimator.add(t,m.angle,m.quality);
+                double delay=number(delayInput)/1000,sd=Math.max(.001,number(deviationInput)/1000),reaction=number(reactionInput)/1000,extra=number(extraInput)/1000,half=Math.toRadians(number(widthInput));
+                if(!Double.isFinite(delay)||!Double.isFinite(sd)||!Double.isFinite(reaction)||!Double.isFinite(extra)||!Double.isFinite(half)||delay<=0||half>Math.PI/2)prediction=null;
+                else if(!live||knownLatency){
+                    prediction=Motion.predict(estimate,dropAngle,delay,sd,age+(live?extra:0),reaction,half);
+                    if(prediction!=null){
+                        cueAngle=Motion.wrap(dropAngle-estimate.omega*(delay+reaction+age+(live?extra:0)));
+                        cueAngleUsable=prediction.usable;
+                    }
+                }
+                if(live&&!knownLatency)setStatus("Camera exposure clock is not comparable to system clock; timing cue disabled on this device.");
+                updateMetrics(m,prediction,age);
+                if(csvRows<50000){csvRows++;append("sample",m,prediction,"");}
+                maybeCue(prediction);
+            }
+        }else updateMetrics(null,null,age);
+        viewport.invalidate();
+    }
+    private void updateMetrics(Motion.Match m,Motion.Prediction p,double age){
+        rpmText.setText(estimate==null?"—":fmt(estimate.rpm,1)+" RPM");
+        phaseText.setText(m==null||m.quality<.25?"—":fmt(Math.toDegrees(m.angle),1)+"°");
+        qualityText.setText(m==null?"—":fmt(m.quality*100,0)+"%");
+        qualityText.setTextColor(m!=null&&m.quality>=.55?MINT:GOLD);
+        if(estimate!=null){
+            double angleError=Math.toDegrees(estimate.residual);
+            detail.setText(fmt(estimate.omega,2)+" rad/s  •  "+estimate.samples+" samples  •  fit residual "+fmt(angleError,2)+"°"+(live?"  •  frame age "+fmt(age*1000,0)+" ms":""));
+        }else detail.setText(m!=null&&m.quality<.25?"Marker lost or ambiguous; reposition / recalibrate.":"Waiting for consistent motion samples.");
+        if(p==null){waitText.setText("—");windowText.setText("Need stable tracking, measured delay, and valid timing settings.");}
+        else{
+            waitText.setText((p.usable?"":"≈ ")+fmt(p.untilPress*1000,0)+" ms");
+            windowText.setText((live?"Estimated cue in ":"Estimated cue offset from frame: ")+fmt(p.untilPress,3)+" s\nPeriod "+fmt(p.period,3)+" s  •  hole ±"+fmt(p.halfWindow*1000,0)+" ms  •  model uncertainty ±"+fmt(p.uncertainty*1000,0)+" ms"+(p.usable?"":"\nUncertainty too high or projection too far; cue withheld."));
+        }
+    }
+    private void maybeCue(Motion.Prediction p){
+        if(!live||!cuesArmed||p==null||!p.usable||delays.count()<3||number(deviationInput)/1000+1e-6<Math.max(.001,delays.std())||Math.abs(number(delayInput)/1000-delays.mean())>.002){previousWait=Double.NaN;return;}
+        long now=SystemClock.elapsedRealtimeNanos();
+        // Frame-discrete cue at entry of the estimated timing window. No automatic machine input.
+        double threshold=Math.min(.05,p.halfWindow);
+        if(p.untilPress<=threshold&&Double.isFinite(previousWait)&&previousWait>threshold&&now-lastCueNanos>500_000_000L){
+            try{if(tone==null)tone=new ToneGenerator(AudioManager.STREAM_MUSIC,80);tone.startTone(ToneGenerator.TONE_PROP_BEEP,60);}catch(Exception ignored){}
+            try{Vibrator vib=(Vibrator)getSystemService(VIBRATOR_SERVICE);if(vib!=null&&vib.hasVibrator())vib.vibrate(VibrationEffect.createOneShot(45,VibrationEffect.DEFAULT_AMPLITUDE));}catch(Exception ignored){}
+            lastCueNanos=now;
+        }
+        previousWait=p.untilPress;
+    }
+    private boolean pausedRecording(){return video!=null&&!video.playing()&&image!=null&&calStage<0;}
+    private void mark(String type){
+        if(!pausedRecording()){setStatus("Pause a real video at the event frame to mark a trial.");return;}
+        if("press".equals(type)){press=timestamp;release=Double.NaN;awaitingOutcome=false;append("press",null,null,"");setStatus("Press marked at "+fmt(timestamp,3)+" s");}
+        else if("release".equals(type)){
+            if(!Double.isFinite(press)||timestamp<press){setStatus("Mark press first.");return;}
+            release=timestamp;append("release",null,null,"");setStatus("Release delay "+fmt((release-press)*1000,1)+" ms");
+        }else{
+            if(!Double.isFinite(press)||timestamp<=press||Double.isFinite(release)&&timestamp<release){setStatus("Mark press and advance to wheel contact.");return;}
+            double measured=timestamp-press;
+            if(!delays.add(measured)){setStatus("Invalid press-to-contact interval (must be 0–10 s).");return;}
+            append("contact",null,null,"press_to_contact="+fmt(measured,6)+(Double.isFinite(release)?";press_to_release="+fmt(release-press,6):""));
+            getPreferences(MODE_PRIVATE).edit().putString("delays",getPreferences(MODE_PRIVATE).getString("delays","")+measured+",").apply();
+            press=release=Double.NaN;awaitingOutcome=true;applyDelays();
+            setStatus("Measured interval "+fmt(measured*1000,1)+" ms. Mark the observed outcome.");
+        }
+    }
+    private void restoreDelays(){
+        String saved=getPreferences(MODE_PRIVATE).getString("delays","");
+        for(String s:saved.split(",")){try{delays.add(Double.parseDouble(s));}catch(Exception ignored){}}
+        applyDelays();
+    }
+    private void applyDelays(){
+        if(delays.count()>0){delayInput.setText(fmt(delays.mean()*1000,2));if(delays.count()>1)deviationInput.setText(fmt(Math.max(1,delays.std()*1000),2));}
+        history.setText(delays.count()==0?"No measured trials yet.":delays.count()+" measured interval(s)  •  mean "+fmt(delays.mean()*1000,1)+" ms"+(delays.count()>1?"  •  SD "+fmt(delays.std()*1000,1)+" ms":"  •  measure more trials"));
+    }
+    private void outcome(boolean jackpot){
+        if(!awaitingOutcome||!pausedRecording()){setStatus("Mark a contact and pause at the outcome first.");return;}
+        awaitingOutcome=false;append("outcome",null,null,jackpot?"jackpot":"other");setStatus("Observed outcome recorded.");
+    }
+    private void clearTrials(){new android.app.AlertDialog.Builder(this).setTitle("Clear calibration trials?").setMessage("This clears saved timing intervals and the current CSV log.").setNegativeButton("Cancel",null).setPositiveButton("Clear",(d,w)->{
+        getPreferences(MODE_PRIVATE).edit().remove("delays").apply();recreate();
+    }).show();}
+    private void append(String kind,Motion.Match m,Motion.Prediction p,String note){
+        csv.append(sessionNo).append(',').append(demo?"demo":live?"camera":"recording").append(',').append(kind).append(',').append(fmt(timestamp,6)).append(',').append(m==null?"":fmt(Math.toDegrees(m.angle),4)).append(',').append(estimate==null?"":fmt(estimate.rpm,4)).append(',').append(m==null?"":fmt(m.quality,4)).append(',').append(estimate==null?"":fmt(Math.toDegrees(estimate.residual),4)).append(',').append(Double.isFinite(number(delayInput))?fmt(number(delayInput)/1000,6):"").append(',').append(p==null?"":fmt(p.untilPress,6)).append(',').append(p==null?"":fmt(p.uncertainty,6)).append(',').append(ballMatch==null||ballMatch.quality<.35?"":fmt(ballMatch.x,6)).append(',').append(ballMatch==null||ballMatch.quality<.35?"":fmt(ballMatch.y,6)).append(',').append(ballMatch==null?"":fmt(ballMatch.quality,4)).append(',').append(note).append('\n');
+    }
+    private static double number(EditText e){try{double n=Double.parseDouble(e.getText().toString());return Double.isFinite(n)&&n>=0?n:Double.NaN;}catch(Exception ex){return Double.NaN;}}
+    private static String fmt(double value,int digits){return String.format(Locale.US,"%."+digits+"f",value);}
+    @Override protected void onPause(){super.onPause();if(video!=null){video.pause();playButton.setText("Play / track");}if(live){stopSource();source.setText("CAMERA STOPPED");setStatus("Open camera again to resume.");}if(demo)frozen=true;}
+    @Override protected void onDestroy(){stopSource();if(image!=null)image.recycle();if(tone!=null)tone.release();super.onDestroy();}
+    private final class WheelView extends View {
+        private final Paint paint=new Paint(Paint.ANTI_ALIAS_FLAG|Paint.FILTER_BITMAP_FLAG);
+        private final RectF bounds=new RectF();
+        WheelView(){super(MainActivity.this);setBackground(shape(BG,12));setContentDescription("Video frame. Tap calibration points on the wheel image.");}
+        @Override protected void onDraw(Canvas c){
+            super.onDraw(c);if(image==null){paint.setColor(MUTED);paint.setTextSize(dp(15));paint.setTextAlign(Paint.Align.CENTER);c.drawText("Video / camera preview",getWidth()/2f,getHeight()/2f,paint);return;}
+            float s=Math.min((float)getWidth()/image.getWidth(),(float)getHeight()/image.getHeight()),w=image.getWidth()*s,h=image.getHeight()*s;
+            bounds.set((getWidth()-w)/2,(getHeight()-h)/2,(getWidth()+w)/2,(getHeight()+h)/2);
+            c.drawBitmap(image,null,bounds,paint);
+            if(wheel!=null){
+                Path path=new Path();for(int i=0;i<=180;i++){double a=Motion.TAU*i/180;float x=X(wheel.x(a,1)),y=Y(wheel.y(a,1));if(i==0)path.moveTo(x,y);else path.lineTo(x,y);}path.close();
+                paint.setStyle(Paint.Style.STROKE);paint.setStrokeWidth(dp(2));paint.setColor(MINT);c.drawPath(path,paint);paint.setStyle(Paint.Style.FILL);
+                if(calStage<0||calStage>=4)dot(c,wheel.x(dropAngle,1),wheel.y(dropAngle,1),GOLD,"DROP");
+                if(Double.isFinite(markerAngle))dot(c,wheel.x(markerAngle,1),wheel.y(markerAngle,1),MINT,"JP");
+                if(Double.isFinite(cueAngle))dot(c,wheel.x(cueAngle,1),wheel.y(cueAngle,1),cueAngleUsable?0xffc6a4ff:MUTED,"CUE");
+            }
+            if(ballStage==1)dot(c,ballX,ballY,INK,"BALL");
+            if(ballMatch!=null&&ballMatch.quality>=.35){
+                Path trail=new Path();boolean first=true;
+                for(float[] pt:ballTrail){if(first){trail.moveTo(X(pt[0]),Y(pt[1]));first=false;}else trail.lineTo(X(pt[0]),Y(pt[1]));}
+                paint.setColor(0xff82b8ff);paint.setStrokeWidth(dp(2));paint.setStyle(Paint.Style.STROKE);c.drawPath(trail,paint);paint.setStyle(Paint.Style.FILL);
+                dot(c,ballMatch.x,ballMatch.y,0xff82b8ff,"BALL");
+            }
+            if(calStage>=0)for(int i=0;i<taps.size();i++)dot(c,taps.get(i)[0],taps.get(i)[1],INK,Integer.toString(i+1));
+        }
+        private float X(double x){return bounds.left+(float)x*bounds.width();}
+        private float Y(double y){return bounds.top+(float)y*bounds.height();}
+        private void dot(Canvas c,double x,double y,int color,String text){
+            paint.setColor(color);paint.setStyle(Paint.Style.STROKE);paint.setStrokeWidth(dp(2));c.drawCircle(X(x),Y(y),dp(9),paint);paint.setStyle(Paint.Style.FILL);paint.setTextSize(dp(11));paint.setTextAlign(Paint.Align.LEFT);c.drawText(text,X(x)+dp(10),Y(y)-dp(5),paint);
+        }
+        @Override public boolean onTouchEvent(android.view.MotionEvent e){
+            if((calStage<0&&ballStage<0)||image==null)return false;
+            if(e.getAction()==android.view.MotionEvent.ACTION_UP&&bounds.contains(e.getX(),e.getY())){
+                tap((e.getX()-bounds.left)/bounds.width(),(e.getY()-bounds.top)/bounds.height());performClick();return true;
+            }
+            return true;
+        }
+        @Override public boolean performClick(){super.performClick();return true;}
+    }
+}
