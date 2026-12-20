@@ -30,6 +30,16 @@ public class LiveTimingTest {
         check(duplicate,"duplicate reference rejected");
         LiveTiming.validate(p,a,r,"second");LiveTiming.validate(p,a,r,"third");
         check(p.trials()==3,"distinct consistent trial identifiers recorded");
+        LiveTiming.Tracker calibrated=new LiveTiming.Tracker(p);
+        boolean eligible=false,withoutReaction=false;
+        for(int i=0;i<100;i++){
+            LiveTiming.Reading rr=calibrated.update(wheel(i/30.0),i/30.0,.03,.2,true);
+            eligible|=rr.cueEligible;
+        }
+        check(eligible,"practice cue eligibility with consistent trials and measured reaction");
+        LiveTiming.Tracker unmeasured=new LiveTiming.Tracker(p);
+        for(int i=0;i<100;i++)withoutReaction|=unmeasured.update(wheel(i/30.0),i/30.0,.03,.2,false).cueEligible;
+        check(!withoutReaction,"reaction test required for practice cue");
         File dir=new File(System.getProperty("java.io.tmpdir"),"bga-test-"+System.nanoTime());dir.mkdirs();File file=new File(dir,"profile.bin");
         p.save(file);LiveTiming.Profile loaded=LiveTiming.Profile.load(file);
         check(loaded.trials()==3&&loaded.match(wheel(3))!=null,"profile persists and reloads");

@@ -62,6 +62,9 @@ public final class MainActivity extends Activity {
     private Switch timingSound;
     private double reactionSeconds=.20;
     private boolean reactionMeasured=false;
+    private boolean timingRunning=false;
+    private long lastTimingUi=0;
+    private final Runnable timingWatchdog=new Runnable(){public void run(){if(!timingRunning)return;if(SystemClock.elapsedRealtimeNanos()-lastTimingUi>300_000_000L){timingCountdown.setText("WAIT");timingCountdown.setTextColor(GOLD);timingStatus.setText("Waiting for fresh camera frames.");}ui.postDelayed(this,150);}};
     private final AtomicBoolean timingUiPending=new AtomicBoolean();
     private final ArrayList<Double> reactionSamples=new ArrayList<>();
     private FrameSource.Camera camera;
@@ -175,6 +178,7 @@ public final class MainActivity extends Activity {
         autoGeneration++;if(autoVideo!=null){autoVideo.close();autoVideo=null;}
         if(autoCamera!=null){autoCamera.close();autoCamera=null;}
         if(autoStatus!=null)autoStatus.setText("Analysis stopped.");
+        timingRunning=false;ui.removeCallbacks(timingWatchdog);
         if(timingCountdown!=null){timingCountdown.setText("—");timingPreview.setVisibility(View.GONE);refreshTimingStatus();}
     }
     private void startAuto(Uri uri){startAuto(uri,false);}
@@ -345,13 +349,14 @@ public final class MainActivity extends Activity {
         final double reaction=reactionSeconds;final boolean measured=reactionMeasured;
         timingStatus.setText("Point at the same machine, same angle. Tracking…");timingCountdown.setText("WAIT");
         timingPreview.setVisibility(View.VISIBLE);
+        timingRunning=true;lastTimingUi=SystemClock.elapsedRealtimeNanos();ui.postDelayed(timingWatchdog,150);
         autoCamera=new FrameSource.Camera(this,new FrameSource.Listener(){
             double previous=Double.NaN;long lastCue=0;
             public void frame(Bitmap bitmap,double seconds,long received,long exposure){
                 try{
                     if(bitmap.getWidth()>=bitmap.getHeight())return;
                     Bitmap scaled=Bitmap.createScaledBitmap(bitmap,AutoAnalyzer.W,AutoAnalyzer.H,true);
-                    int[] pixels=new int[AutoAnalyzer.W*AutoAnalyzer.H];scaled.getPixels(pixels,0,AutoAnalyzer.W,AutoAnalyzer.H);
+                    int[] pixels=new int[AutoAnalyzer.W*AutoAnalyzer.H];scaled.getPixels(pixels,0,AutoAnalyzer.W,0,0,AutoAnalyzer.W,AutoAnalyzer.H);
                     if(scaled!=bitmap)scaled.recycle();
                     long now=SystemClock.elapsedRealtimeNanos();
                     double age=exposure>0&&now>=exposure?(now-exposure)/1e9:Double.NaN;
@@ -359,15 +364,15 @@ public final class MainActivity extends Activity {
                     Motion.Prediction p=reading.prediction;
                     double wait=p==null?Double.NaN:p.untilPress;
                     boolean crossing=reading.cueEligible&&Double.isFinite(previous)&&previous>.08&&wait<=.08&&now-lastCue>1_000_000_000L;
-                    previous=wait;if(crossing)lastCue=now;
                     if(!timingUiPending.compareAndSet(false,true))return;
+                    previous=wait;if(crossing)lastCue=now;
                     Bitmap thumb=Bitmap.createScaledBitmap(bitmap,180,320,true);
                     if(thumb==bitmap)thumb=bitmap.copy(Bitmap.Config.ARGB_8888,false);
                     final Bitmap preview=thumb;
                     ui.post(()->{
                         try{
                             if(id!=autoGeneration){preview.recycle();return;}
-                            timingPreview.setImageBitmap(preview);
+                            timingPreview.setImageBitmap(preview);lastTimingUi=SystemClock.elapsedRealtimeNanos();
                             if(p==null){timingCountdown.setText("WAIT");timingCountdown.setTextColor(GOLD);timingStatus.setText(Double.isFinite(age)?"Tracking uncertain — keep the wheel visible and hold steady.":"Camera timing unavailable — no cue.");return;}
                             double elapsed=(SystemClock.elapsedRealtimeNanos()-now)/1e9;
                             double remaining=wait-elapsed;
