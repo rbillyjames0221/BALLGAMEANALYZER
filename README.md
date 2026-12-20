@@ -1,0 +1,48 @@
+# Ball Game Analyzer
+
+An offline Android prototype for measuring a physical rotating prize wheel and a falling ball. It reads recordings or a rear-camera stream, estimates wheel phase and angular velocity, and projects the timing window for a chosen drop point. It **does not guarantee a jackpot**, control a machine, predict a random number generator, or prove that timing determines the outcome. Use only where permitted by the machine operator.
+
+## Install
+
+Download the signed debug APK from [GitHub Actions](../../actions) after a successful build. Android 8.0 (API 26) or newer is required. Enable installation from the source you use to open the APK if Android prompts you. Debug builds are for testing; not Play Store releases.
+
+## Quick start
+
+1. Record the wheel with a fixed camera. Prefer a well-lit, unobstructed view that shows the pressing hand, release, wheel contact and final outcome. At least 60 fps is preferable; actual presentation timestamps are used, not nominal FPS.
+2. Import an H.264 MP4. The first decoded frame pauses. Tap **Calibrate**, then select the center, two wheel ring axis endpoints, drop contact point and a unique moving jackpot marker. The axes define an affine ellipse; a tilted or perspective-distorted view may require a better camera angle. Select a distinctive part of the marker at the radius of the prize-hole centers. The ring must remain visible and fixed in the frame.
+3. Tap **Play / track** and inspect RPM, match quality and fit residual. Pause or advance one decoded frame at a time. Mark **press**, optionally **release**, and **contact** on the frames showing those events. Repeat for at least three different trials; a larger independent sample is better. Mark an observed outcome after contact. The app estimates the mean and sample standard deviation of the press-to-contact duration. Rewind retains wheel calibration; importing a new recording requires calibration again. Trial durations are saved across sessions; clear them when switching machines.
+4. Enter the hole half-angle in degrees and, optionally, measured reaction lead and additional camera/cue lag. Delay uncertainty should include frame quantization and observed variation. If the fit is stable the app reports an estimated timing offset, model uncertainty and window. These are **not** calibrated probabilities of success.
+5. Optionally use **Track ball (beta)** on a frame with the ball visible. Select its center then edge. Resume tracking to view a short path and image-space speed in pixels/second. It is appearance-based and can lose the ball after rapid movement, bouncing or occlusion; it is not used to control a timing cue.
+6. In **Live camera**, fix the device in place and recalibrate on the frozen image. Resume tracking. The cue is opt-in and is withheld when the fit is unstable, measured timing variance is too large, there are fewer than three saved press-to-contact intervals, the camera exposure clock cannot be compared to system time, or the projection is unreliable. Audio and vibration indicate the estimated timing window, not an assurance of success. Test against recorded observations before trying live mode.
+7. Export the current session CSV for offline review. It contains wheel samples, manually marked events and outcomes; up to 50,000 sample rows per app session. The demo is synthetic, never evidence about an actual machine.
+
+## Implementation
+
+- Native Java Android application, no internet permission and no third-party runtime dependencies.
+- Software-friendly wheel calibration with a two-axis affine ellipse.
+- Rotating RGB patch search over 360 angular bins; ambiguity and appearance error lower match quality.
+- Actual MediaCodec presentation timestamps from recordings; Camera2 exposure timestamps where the camera provides a comparable clock.
+- Rolling phase-unwrapped least-squares angular velocity fit, residual and velocity-error estimates.
+- Constant-velocity projection, observed press-to-contact delay, delay dispersion, reaction and frame age.
+- Manual trial annotations and CSV export; optional live cue and separate experimental ball appearance tracker.
+- Demo generator and standalone synthetic math tests.
+
+Constant-speed model: with signed angular velocity omega, marker phase theta, target phase alpha, projected contact occurs when theta + omega*(wait + press_to_contact + reaction + frame_age) equals alpha modulo 2*pi. Timing variance, marker ambiguity, perspective distortion, wheel acceleration, occlusion, hidden electronics, bouncing and camera latency may make the projection wrong. Motion that advances more than half a revolution between samples is not recoverable from phase unwrapping. The confidence indicator measures appearance separation/fit quality rather than probability of entering a slot. An actual video is necessary to validate this app, and real machine footage has not been supplied.
+
+## Build
+
+Android Studio: open the repository as a Gradle project (AGP 8.7.3, JDK 17, Android SDK 35). Use **Build > Build APK(s)**. A Gradle wrapper is not bundled, so use a compatible installed Gradle (8.9).
+
+CLI, without Gradle or downloads at build time (requires JDK, zip, Android SDK platform 35 and build-tools 35.0.0):
+
+```sh
+sdkmanager "platforms;android-35" "build-tools;35.0.0"
+bash scripts/test-motion.sh
+bash scripts/build-apk.sh
+```
+
+The direct build creates and validates a locally signed debug APK at `build/outputs/BallGameAnalyzer-debug.apk`. Keep the same private debug keystore for upgrade compatibility; do not commit it. CI runs the same scripts and attaches the APK. APKs produced locally and by CI are signed with different debug keys unless explicitly configured.
+
+## Validation
+
+Synthetic tests cover forward/reverse phase wrapping, timing projection, camera and reaction latency, delay dispersion, marker ambiguity, tracking gaps, wheel basis and trial statistics. This is a prototype; compatibility with a particular physical Android camera, video decoder, or actual prize machine must be tested on-device.
