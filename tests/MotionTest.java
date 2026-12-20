@@ -29,6 +29,24 @@ public final class MotionTest{
             if(Math.abs(Motion.signed(projective.angle(x,y)-a))>1e-8||Math.abs(projective.radius(x,y)-.62)>1e-8)throw new AssertionError("projective inner ring round trip");
         }
         check(true,"projective perspective and inner ring round trip");
+        Motion.Pixels cabinet=(x,y)->{
+            double a=Math.hypot(x-.25,y-.25),b=Math.hypot(x-.75,y-.30);
+            if(a<.007)return 0xffffff;
+            if(a<.015)return 0x001122;
+            if(b<.007)return 0xdddd11;
+            if(b<.015)return 0x002255;
+            return 0x405060;
+        };
+        Motion.Stabilizer stable=new Motion.Stabilizer(cabinet,new float[]{.25f,.25f},new float[]{.75f,.30f});
+        check(stable.update((x,y)->cabinet.rgb(x-.012,y+.009)),"cabinet anchors follow translated image");
+        check(Math.abs(stable.x(.5,.5)-.512)<.005&&Math.abs(stable.y(.5,.5)-.491)<.005,"camera translation correction");
+        check(!stable.update((x,y)->0x405060),"lost cabinet anchors rejected");
+        stable.reset();
+        check(Math.abs(stable.x(.5,.5)-.5)<1e-9,"stabilizer reset");
+        Motion.Pixels innerFirst=(x,y)->Math.abs(projective.radius(x,y)-.62)<.05&&Math.abs(Motion.signed(projective.angle(x,y)-.8))<.055?0xffcc44:0x203040;
+        Motion.Pixels innerNext=(x,y)->Math.abs(projective.radius(x,y)-.62)<.05&&Math.abs(Motion.signed(projective.angle(x,y)-1.9))<.055?0xffcc44:0x203040;
+        Motion.Match innerMatch=new Motion.Tracker(projective,innerFirst,.8,.62).detect(innerNext);
+        check(Math.abs(Motion.signed(innerMatch.angle-1.9))<.05&&innerMatch.quality>.55,"inner-ring marker tracking");
         Motion.Pixels first=ring(w,.9,false),next=ring(w,2.0,false),ambiguous=ring(w,2.0,true);
         Motion.Tracker tracker=new Motion.Tracker(w,first,.9);
         Motion.Match m=tracker.detect(next);

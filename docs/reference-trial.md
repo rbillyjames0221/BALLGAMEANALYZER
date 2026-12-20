@@ -16,3 +16,7 @@ User-provided petal_20261220_172840.mp4 (not committed). 1080 × 1920, 30 fps, 2
 Visual press-to-illumination interval approximately 0.933 s (28 frame intervals), not a calibrated electrical press-to-contact delay. Frame resolution 33.3 ms; exact switch actuation and contact may occur between frames. Wheel period visually approximately 7.4 s (~8 RPM), not a calibrated angular velocity measurement. One success cannot establish repeatability, win probability, or whether hidden controls affect the result.
 
 Machine has two concentric prize rings, fixed drop path near far outer ring, red jackpot marking, glass reflections and handheld camera movement. New calibration addresses these properties. Do not treat reference values as multi-trial statistics. Independent trials and device testing remain required.
+
+## Preliminary angular-speed fit
+
+Twelve manually selected jackpot centers from 1.0–7.5 s (excluding the near-side occlusion) were fitted to a constant-angular-speed projective orbit. Estimated period: 7.48 s; speed: 8.02 RPM. The fit has about 2.4 pixels per coordinate RMS on the reduced contact sheet. These are approximate manual measurements; handheld motion, annotation error and model assumptions limit accuracy. They are not an independent validation of the Android tracker.
