@@ -10,7 +10,7 @@ mkdir -p "$BUILD/classes" "$BUILD/dex" "$BUILD/res" "$PWD/build/outputs"
 rm -rf "$BUILD/classes" "$BUILD/dex" "$BUILD/res"
 mkdir -p "$BUILD/classes" "$BUILD/dex" "$BUILD/res"
 "$BT/aapt2" compile --dir app/src/main/res -o "$BUILD/res.zip"
-"$BT/aapt2" link -I "$ANDROID_JAR" --manifest app/src/main/AndroidManifest.xml --min-sdk-version 26 --target-sdk-version 34 --version-code 3 --version-name 0.3.0 --debug-mode -o "$BUILD/base.apk" "$BUILD/res.zip"
+"$BT/aapt2" link -I "$ANDROID_JAR" --manifest app/src/main/AndroidManifest.xml --min-sdk-version 26 --target-sdk-version 34 --version-code 4 --version-name 0.4.0 --debug-mode -o "$BUILD/base.apk" "$BUILD/res.zip"
 mapfile -t SOURCES < <(find app/src/main/java -name '*.java' | sort)
 if [[ -n "${ECJ_JAR:-}" ]]; then
   java -jar "$ECJ_JAR" -8 -encoding UTF-8 -bootclasspath "$ANDROID_JAR:$BT/core-lambda-stubs.jar" -classpath "$ANDROID_JAR" -d "$BUILD/classes" "${SOURCES[@]}"

@@ -21,7 +21,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 public final class MainActivity extends Activity {
-    private static final int OPEN=10, SAVE=11, CAMERA=12, AUTO_OPEN=13, AUTO_CAMERA=14;
+    private static final int OPEN=10, SAVE=11, CAMERA=12, AUTO_OPEN=13, AUTO_CAMERA=14, LEARN_OPEN=15, TIMING_CAMERA=16;
     private static final int BG=0xff101820, PANEL=0xff1c2934, LINE=0xff324651, INK=0xffedf5f4, MUTED=0xffa0b5bf, MINT=0xff50dfc2, GOLD=0xffffcf6e;
     private final Handler ui=new Handler(Looper.getMainLooper());
     private final AtomicBoolean cameraPending=new AtomicBoolean();
@@ -56,6 +56,14 @@ public final class MainActivity extends Activity {
     private LinearLayout advanced;
     private int autoGeneration;
     private AutoAnalyzer.Result lastAuto;
+    private LiveTiming.Profile timingProfile;
+    private TextView timingStatus,timingCountdown;
+    private ImageView timingPreview;
+    private Switch timingSound;
+    private double reactionSeconds=.20;
+    private boolean reactionMeasured=false;
+    private final AtomicBoolean timingUiPending=new AtomicBoolean();
+    private final ArrayList<Double> reactionSamples=new ArrayList<>();
     private FrameSource.Camera camera;
     private Uri videoUri;
     private WheelView viewport;
@@ -78,7 +86,7 @@ public final class MainActivity extends Activity {
     };
     @Override public void onCreate(Bundle saved){
         super.onCreate(saved);getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-        buildUi();setStatus("Import a video or open the rear camera. Try Demo to test the workflow.");
+        buildUi();loadTimingProfile();setStatus("Import a video or open the rear camera. Try Demo to test the workflow.");
         restoreDelays();
     }
     private int dp(float x){return Math.round(x*getResources().getDisplayMetrics().density);}
@@ -104,6 +112,17 @@ public final class MainActivity extends Activity {
         LinearLayout root=vertical();root.setPadding(dp(14),dp(16),dp(14),dp(24));scroll.addView(root);setContentView(scroll);
         TextView title=label("Ball Game Analyzer",26,INK);title.setTypeface(null,Typeface.BOLD);root.addView(title);
         source=label("NO SOURCE  •  OFFLINE",12,MINT);root.addView(source);spacer(root,12);
+        LinearLayout timing=card(root);
+        timing.addView(heading("Live timing • experimental"));
+        timing.addView(label("1. Learn a successful video. 2. Point camera at the same machine. 3. Watch the estimated countdown.",13,MUTED));
+        addRow(timing,button("Learn jackpot video",this::chooseLearn,true),button("Start live timing",this::requestTimingCamera,true));
+        addRow(timing,button("Reaction test",this::reactionTest,false),button("Reset reference",this::resetTimingProfile,false));
+        timingStatus=label("No successful reference learned yet.",13,MUTED);timing.addView(timingStatus);
+        timingCountdown=label("—",36,MINT);timingCountdown.setTypeface(null,Typeface.BOLD);timing.addView(timingCountdown);
+        timingPreview=new ImageView(this);timingPreview.setAdjustViewBounds(true);timingPreview.setVisibility(View.GONE);timing.addView(timingPreview,new LinearLayout.LayoutParams(-1,dp(220)));
+        timingSound=new Switch(this);timingSound.setText("Practice beep / vibration (3 confirmed videos + reaction test)");timingSound.setTextColor(INK);timing.addView(timingSound);
+        addRow(timing,button("Stop live timing",this::cancelAuto,false));
+        timing.addView(label("Experimental estimate, not a guaranteed jackpot. Stop if tracking is lost.",12,GOLD));
         LinearLayout automatic=card(root);
         automatic.addView(heading("Automatic video analysis"));
         automatic.addView(label("Choose a recording of the same type of machine. No manual calibration required. Keep the wheel, tube and button visible.",13,MUTED));
@@ -156,8 +175,10 @@ public final class MainActivity extends Activity {
         autoGeneration++;if(autoVideo!=null){autoVideo.close();autoVideo=null;}
         if(autoCamera!=null){autoCamera.close();autoCamera=null;}
         if(autoStatus!=null)autoStatus.setText("Analysis stopped.");
+        if(timingCountdown!=null){timingCountdown.setText("—");timingPreview.setVisibility(View.GONE);refreshTimingStatus();}
     }
-    private void startAuto(Uri uri){
+    private void startAuto(Uri uri){startAuto(uri,false);}
+    private void startAuto(Uri uri,boolean learn){
         cancelAuto();stopSource();lastAuto=null;
         final int id=autoGeneration;final AutoAnalyzer analyzer=new AutoAnalyzer();
         autoStatus.setText("Analyzing video…");autoResult.setText("Finding wheel, button and falling ball…");autoPreview.setVisibility(View.GONE);
@@ -186,9 +207,13 @@ public final class MainActivity extends Activity {
                     catch(Exception ignored){}finally{try{retriever.release();}catch(Exception ignored){}}
                 }
                 final Bitmap preview=evidence;
+                String digest=null;
+                if(learn)try{digest=videoDigest(uri);}catch(Exception ignored){}
+                final String hash=digest;
                 ui.post(()->{
                     if(id!=autoGeneration){if(preview!=null)preview.recycle();return;}
                     showAutoResult(result,"Video");
+                    if(learn){if(hash==null)timingStatus.setText("Could not read video fingerprint.");else confirmReference(analyzer,result,hash);}
                     if(preview!=null){autoPreview.setImageBitmap(preview);autoPreview.setVisibility(View.VISIBLE);}
                 });
             }
@@ -254,10 +279,119 @@ public final class MainActivity extends Activity {
             }
         });autoCamera.start();
     }
+    private java.io.File timingFile(){return new java.io.File(getFilesDir(),"timing-reference-v4.bin");}
+    private void loadTimingProfile(){
+        try{if(timingFile().exists())timingProfile=LiveTiming.Profile.load(timingFile());}catch(Exception e){timingProfile=null;}
+        reactionMeasured=getPreferences(MODE_PRIVATE).getBoolean("reaction_measured",false);
+        reactionSeconds=getPreferences(MODE_PRIVATE).getFloat("reaction_seconds",.20f);
+        refreshTimingStatus();
+    }
+    private void refreshTimingStatus(){
+        timingStatus.setText(timingProfile==null?"Learn a successful video first.":timingProfile.trials()+" confirmed recording(s) • observed delay "+fmt(timingProfile.delay()*1000,0)+" ms • "+(reactionMeasured?"reaction "+fmt(reactionSeconds*1000,0)+" ms":"reaction test not done")+(timingProfile.trials()<3?" • countdown only":" • practice cue requires stable tracking and reaction test"));
+    }
+    private void chooseLearn(){
+        Intent i=new Intent(Intent.ACTION_OPEN_DOCUMENT);i.setType("video/*");i.addCategory(Intent.CATEGORY_OPENABLE);startActivityForResult(i,LEARN_OPEN);
+    }
+    private String videoDigest(Uri uri)throws Exception{
+        java.security.MessageDigest digest=java.security.MessageDigest.getInstance("SHA-256");
+        try(java.io.InputStream in=getContentResolver().openInputStream(uri)){
+            if(in==null)throw new java.io.IOException("Video unavailable");byte[] buf=new byte[65536];int n;
+            while((n=in.read(buf))!=-1){if(Thread.currentThread().isInterrupted())throw new java.io.InterruptedIOException();digest.update(buf,0,n);}
+        }
+        StringBuilder s=new StringBuilder();for(byte v:digest.digest())s.append(String.format(Locale.US,"%02x",v&255));return s.toString();
+    }
+    private void confirmReference(AutoAnalyzer analyzer,AutoAnalyzer.Result result,String hash){
+        new android.app.AlertDialog.Builder(this).setTitle("Was this a successful jackpot round?")
+            .setMessage("Only confirm if you personally observed the jackpot. The app cannot read the prize label reliably.")
+            .setNegativeButton("No / unsure",null).setPositiveButton("Yes, jackpot",(dialog,which)->{
+                try{
+                    LiveTiming.Profile candidate=timingProfile==null?LiveTiming.learn(analyzer,result,hash):LiveTiming.Profile.load(timingFile());
+                    if(timingProfile!=null)LiveTiming.validate(candidate,analyzer,result,hash);
+                    candidate.save(timingFile());timingProfile=candidate;refreshTimingStatus();
+                }catch(Exception e){timingStatus.setText("Reference not saved: "+e.getMessage());}
+            }).show();
+    }
+    private void resetTimingProfile(){
+        new android.app.AlertDialog.Builder(this).setTitle("Reset learned wheel?")
+            .setNegativeButton("Cancel",null).setPositiveButton("Reset",(d,w)->{cancelAuto();timingFile().delete();timingProfile=null;refreshTimingStatus();}).show();
+    }
+    private void reactionTest(){
+        cancelAuto();reactionSamples.clear();reactionRound();
+    }
+    private void reactionRound(){
+        if(reactionSamples.size()>=5){
+            Collections.sort(reactionSamples);reactionSeconds=reactionSamples.get(2);reactionMeasured=true;
+            getPreferences(MODE_PRIVATE).edit().putBoolean("reaction_measured",true).putFloat("reaction_seconds",(float)reactionSeconds).apply();refreshTimingStatus();return;
+        }
+        Button tap=button("Wait for GO",()->{},false);
+        final long[] ready={0};final android.app.AlertDialog d=new android.app.AlertDialog.Builder(this).setTitle("Reaction test "+(reactionSamples.size()+1)+"/5").setView(tap).setNegativeButton("Cancel",null).create();
+        tap.setOnClickListener(v->{
+            if(ready[0]==0){tap.setText("Too early — wait for GO");return;}
+            double elapsed=(SystemClock.elapsedRealtimeNanos()-ready[0])/1e9;
+            d.dismiss();if(elapsed>=.10&&elapsed<=1.5)reactionSamples.add(elapsed);reactionRound();
+        });
+        d.show();ui.postDelayed(()->{if(d.isShowing()){ready[0]=SystemClock.elapsedRealtimeNanos();tap.setText("GO — TAP");tap.setBackground(shape(MINT,10));tap.setTextColor(BG);}},1000+new Random().nextInt(1800));
+    }
+    private void requestTimingCamera(){
+        if(timingProfile==null){timingStatus.setText("Learn a successful jackpot video first.");return;}
+        if(checkSelfPermission(Manifest.permission.CAMERA)!=PackageManager.PERMISSION_GRANTED){requestPermissions(new String[]{Manifest.permission.CAMERA},TIMING_CAMERA);return;}
+        startTimingCamera();
+    }
+    private void startTimingCamera(){
+        if(timingProfile==null)return;
+        cancelAuto();stopSource();final int id=autoGeneration;
+        final LiveTiming.Profile profile=timingProfile;
+        final LiveTiming.Tracker tracker=new LiveTiming.Tracker(profile);
+        final double reaction=reactionSeconds;final boolean measured=reactionMeasured;
+        timingStatus.setText("Point at the same machine, same angle. Tracking…");timingCountdown.setText("WAIT");
+        timingPreview.setVisibility(View.VISIBLE);
+        autoCamera=new FrameSource.Camera(this,new FrameSource.Listener(){
+            double previous=Double.NaN;long lastCue=0;
+            public void frame(Bitmap bitmap,double seconds,long received,long exposure){
+                try{
+                    if(bitmap.getWidth()>=bitmap.getHeight())return;
+                    Bitmap scaled=Bitmap.createScaledBitmap(bitmap,AutoAnalyzer.W,AutoAnalyzer.H,true);
+                    int[] pixels=new int[AutoAnalyzer.W*AutoAnalyzer.H];scaled.getPixels(pixels,0,AutoAnalyzer.W,AutoAnalyzer.H);
+                    if(scaled!=bitmap)scaled.recycle();
+                    long now=SystemClock.elapsedRealtimeNanos();
+                    double age=exposure>0&&now>=exposure?(now-exposure)/1e9:Double.NaN;
+                    LiveTiming.Reading reading=tracker.update(pixels,seconds,age,reaction,measured);
+                    Motion.Prediction p=reading.prediction;
+                    double wait=p==null?Double.NaN:p.untilPress;
+                    boolean crossing=reading.cueEligible&&Double.isFinite(previous)&&previous>.08&&wait<=.08&&now-lastCue>1_000_000_000L;
+                    previous=wait;if(crossing)lastCue=now;
+                    if(!timingUiPending.compareAndSet(false,true))return;
+                    Bitmap thumb=Bitmap.createScaledBitmap(bitmap,180,320,true);
+                    if(thumb==bitmap)thumb=bitmap.copy(Bitmap.Config.ARGB_8888,false);
+                    final Bitmap preview=thumb;
+                    ui.post(()->{
+                        try{
+                            if(id!=autoGeneration){preview.recycle();return;}
+                            timingPreview.setImageBitmap(preview);
+                            if(p==null){timingCountdown.setText("WAIT");timingCountdown.setTextColor(GOLD);timingStatus.setText(Double.isFinite(age)?"Tracking uncertain — keep the wheel visible and hold steady.":"Camera timing unavailable — no cue.");return;}
+                            double elapsed=(SystemClock.elapsedRealtimeNanos()-now)/1e9;
+                            double remaining=wait-elapsed;
+                            if(elapsed>.10){timingCountdown.setText("WAIT");timingStatus.setText("Camera processing delayed.");return;}
+                            boolean near=remaining<=.08&&remaining>=-.05;
+                            timingCountdown.setText(near?(reading.cueEligible?"TEST NOW":"ALIGNMENT (preview)"):fmt(Math.max(0,remaining),2)+" s");
+                            timingCountdown.setTextColor(near?MINT:INK);
+                            timingStatus.setText(fmt(reading.fit.rpm,2)+" RPM • estimated uncertainty ±"+fmt(p.uncertainty*1000,0)+" ms • "+(reading.cueEligible?"practice cue eligible":"preview only"));
+                            if(crossing&&remaining>=-.05&&timingSound.isChecked()){
+                                try{if(tone==null)tone=new ToneGenerator(AudioManager.STREAM_MUSIC,80);tone.startTone(ToneGenerator.TONE_PROP_BEEP,60);}catch(Exception ignored){}
+                                try{Vibrator v=(Vibrator)getSystemService(VIBRATOR_SERVICE);if(v!=null&&v.hasVibrator())v.vibrate(VibrationEffect.createOneShot(45,VibrationEffect.DEFAULT_AMPLITUDE));}catch(Exception ignored){}
+                            }
+                        }finally{timingUiPending.set(false);}
+                    });
+                }finally{bitmap.recycle();}
+            }
+            public void message(String message){ui.post(()->{if(id==autoGeneration){cancelAuto();timingStatus.setText(message);}});}
+        });autoCamera.start();
+    }
     private void chooseVideo(){Intent i=new Intent(Intent.ACTION_OPEN_DOCUMENT);i.setType("video/*");i.addCategory(Intent.CATEGORY_OPENABLE);startActivityForResult(i,OPEN);}
     @Override protected void onActivityResult(int request,int result,Intent data){
         super.onActivityResult(request,result,data);
         if(result!=RESULT_OK||data==null||data.getData()==null)return;
+        if(request==LEARN_OPEN){startAuto(data.getData(),true);return;}
         if(request==AUTO_OPEN){startAuto(data.getData());return;}
         if(request==OPEN){cancelAuto();videoUri=data.getData();startVideo(false);}
         if(request==SAVE){
@@ -306,6 +440,7 @@ public final class MainActivity extends Activity {
     }
     @Override public void onRequestPermissionsResult(int request,String[] permissions,int[] results){
         super.onRequestPermissionsResult(request,permissions,results);
+        if(request==TIMING_CAMERA){if(results.length>0&&results[0]==PackageManager.PERMISSION_GRANTED)startTimingCamera();else timingStatus.setText("Camera permission denied.");return;}
         if(request==AUTO_CAMERA){if(results.length>0&&results[0]==PackageManager.PERMISSION_GRANTED)startAutoCamera();else autoStatus.setText("Camera permission denied. Video analysis remains available.");return;}
         if(request==CAMERA&&results.length>0&&results[0]==PackageManager.PERMISSION_GRANTED)startCamera();
         else if(request==CAMERA)setStatus("Camera permission denied. Video import remains available.");

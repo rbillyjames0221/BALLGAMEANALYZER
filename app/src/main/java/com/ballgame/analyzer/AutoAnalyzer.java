@@ -57,7 +57,7 @@ public final class AutoAnalyzer {
         n=0;for(int x=329;x>=30;x--){n+=cols[x];if(n>=count*.025){r=x;break;}}
         if(r-l<155)return null;return new Box(l,t,r,b);
     }
-    private static float[] signature(int[] rgb,Box q){
+    static float[] signature(int[] rgb,Box q){
         float[] f=new float[GW*GH*3];double[] sum=new double[3],sq=new double[3];int n=0;
         for(int y=0;y<GH;y++)for(int x=0;x<GW;x++){
             double r=0,g=0,b=0;
@@ -71,9 +71,9 @@ public final class AutoAnalyzer {
         for(int i=0;i<f.length;i++){int k=i%3;double mean=sum[k]/(GW*GH),sd=Math.sqrt(Math.max(1,sq[k]/(GW*GH)-mean*mean));f[i]=(float)((f[i]-mean)/sd);}
         return f;
     }
-    private static final class Sample {final double t;final float[] f;Sample(double t,float[] f){this.t=t;this.f=f;}}
+    static final class Sample {final double t;final float[] f;Sample(double t,float[] f){this.t=t;this.f=f;}}
     private static final class Button {final double t;final int n;Button(double t,int n){this.t=t;this.n=n;}}
-    private final ArrayList<Sample> samples=new ArrayList<>();
+    final ArrayList<Sample> samples=new ArrayList<>();
     private final ArrayList<Button> buttons=new ArrayList<>();
     private final ArrayList<Ball> recent=new ArrayList<>();
     private final boolean[] mask=new boolean[N];
