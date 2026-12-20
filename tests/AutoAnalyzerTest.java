@@ -12,6 +12,19 @@ public class AutoAnalyzerTest{
         for(int i=0;i<20;i++)a.add(rgb,i/30.0);
         AutoAnalyzer.Result r=a.finish();
         check(r.frames==20&&r.wheelFrames==20&&!Double.isFinite(r.period)&&!Double.isFinite(r.press),"short static video withholds unsupported measurements");
+        AutoAnalyzer repeat=new AutoAnalyzer();
+        for(int i=0;i<270;i++){
+            int[] f=rgb.clone();double angle=i/30.0*2*Math.PI/6;
+            for(int j=0;j<9;j++){
+                double phase=angle+j*2*Math.PI/9;
+                int cx=(int)(175+95*Math.cos(phase)),cy=(int)(430+58*Math.sin(phase));
+                int color=j==0?0xdd3344:j%3==0?0x2255aa:j%3==1?0x338855:0xdca030;
+                for(int y=cy-7;y<=cy+7;y++)for(int x=cx-9;x<=cx+9;x++)if(Math.hypot((x-cx)/1.3,y-cy)<7)f[y*360+x]=color;
+            }
+            repeat.add(f,i/30.0);
+        }
+        AutoAnalyzer.Result rr=repeat.finish();
+        check(Double.isFinite(rr.period)&&Math.abs(rr.period-6)<.15,"automatic period from repeated rotating texture");
         AutoAnalyzer ball=new AutoAnalyzer();
         for(int i=0;i<45;i++){
             int[] f=rgb.clone();

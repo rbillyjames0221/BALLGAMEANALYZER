@@ -25,8 +25,8 @@ public final class AutoAnalyzer {
         public boolean redRimCandidate;
         public String summary(){
             StringBuilder s=new StringBuilder();
-            s.append("Analyzed ").append(frames).append(" frames (").append(fmt(duration,2)).append(" s).\n");
-            s.append("Wheel visible: ").append(wheelFrames).append("/").append(frames).append(" frames.\n");
+            s.append("Analyzed ").append(frames).append(" frames (").append(fmt(duration,2)).append(" s between first and last frame).\n");
+            s.append("Wheel-like region detected: ").append(wheelFrames).append("/").append(frames).append(" frames.\n");
             if(Double.isFinite(period))s.append("Estimated wheel speed: ").append(fmt(rpm,2)).append(" RPM\nOne rotation: ").append(fmt(period,2)).append(" seconds\n");
             else s.append("Wheel speed: not enough clear repeating motion.\n");
             if(Double.isFinite(press))s.append("Possible button press: ").append(fmt(press,3)).append(" s\n");

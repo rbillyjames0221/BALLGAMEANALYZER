@@ -21,7 +21,7 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 public final class MainActivity extends Activity {
-    private static final int OPEN=10, SAVE=11, CAMERA=12, AUTO_OPEN=13;
+    private static final int OPEN=10, SAVE=11, CAMERA=12, AUTO_OPEN=13, AUTO_CAMERA=14;
     private static final int BG=0xff101820, PANEL=0xff1c2934, LINE=0xff324651, INK=0xffedf5f4, MUTED=0xffa0b5bf, MINT=0xff50dfc2, GOLD=0xffffcf6e;
     private final Handler ui=new Handler(Looper.getMainLooper());
     private final AtomicBoolean cameraPending=new AtomicBoolean();
@@ -50,6 +50,7 @@ public final class MainActivity extends Activity {
     private Motion.Estimate estimate;
     private FrameSource.Video video;
     private FrameSource.Video autoVideo;
+    private FrameSource.Camera autoCamera;
     private TextView autoStatus,autoResult;
     private ImageView autoPreview;
     private LinearLayout advanced;
@@ -106,7 +107,8 @@ public final class MainActivity extends Activity {
         LinearLayout automatic=card(root);
         automatic.addView(heading("Automatic video analysis"));
         automatic.addView(label("Choose a recording of the same type of machine. No manual calibration required. Keep the wheel, tube and button visible.",13,MUTED));
-        addRow(automatic,button("Analyze video",this::chooseAuto,true),button("Cancel",this::cancelAuto,false));
+        addRow(automatic,button("Analyze video",this::chooseAuto,true),button("Live scan",this::requestAutoCamera,false));
+        addRow(automatic,button("Saved reports",this::showAutoHistory,false),button("Cancel",this::cancelAuto,false));
         autoStatus=label("Ready • on-device • first 30 seconds",13,MINT);automatic.addView(autoStatus);
         autoPreview=new ImageView(this);autoPreview.setAdjustViewBounds(true);autoPreview.setVisibility(View.GONE);automatic.addView(autoPreview,new LinearLayout.LayoutParams(-1,dp(210)));
         autoResult=label("Your measurements will appear here.",15,INK);automatic.addView(autoResult);
@@ -152,6 +154,7 @@ public final class MainActivity extends Activity {
     }
     private void cancelAuto(){
         autoGeneration++;if(autoVideo!=null){autoVideo.close();autoVideo=null;}
+        if(autoCamera!=null){autoCamera.close();autoCamera=null;}
         if(autoStatus!=null)autoStatus.setText("Analysis stopped.");
     }
     private void startAuto(Uri uri){
@@ -185,12 +188,71 @@ public final class MainActivity extends Activity {
                 final Bitmap preview=evidence;
                 ui.post(()->{
                     if(id!=autoGeneration){if(preview!=null)preview.recycle();return;}
-                    lastAuto=result;autoStatus.setText("Analysis complete • estimates, not verified outcomes");
-                    autoResult.setText(result.summary());
+                    showAutoResult(result,"Video");
                     if(preview!=null){autoPreview.setImageBitmap(preview);autoPreview.setVisibility(View.VISIBLE);}
                 });
             }
         });autoVideo.startFast();
+    }
+    private void showAutoResult(AutoAnalyzer.Result result,String sourceName){
+        lastAuto=result;autoStatus.setText("Analysis complete • estimates only");
+        autoResult.setText(result.summary());
+        String history=getPreferences(MODE_PRIVATE).getString("auto_reports","");
+        String date=new java.text.SimpleDateFormat("yyyy-MM-dd HH:mm",Locale.US).format(new java.util.Date());
+        String record=date+" • "+sourceName+"\n"+result.summary();
+        String combined=record+(history.isEmpty()?"":"\n\n──────────\n\n"+history);
+        if(combined.length()>16000)combined=combined.substring(0,16000);
+        getPreferences(MODE_PRIVATE).edit().putString("auto_reports",combined).apply();
+    }
+    private void showAutoHistory(){
+        String h=getPreferences(MODE_PRIVATE).getString("auto_reports","");
+        new android.app.AlertDialog.Builder(this).setTitle("Saved analysis reports")
+            .setMessage(h.isEmpty()?"No completed reports yet.":h)
+            .setNegativeButton("Close",null)
+            .setNeutralButton("Clear",(dialog,which)->new android.app.AlertDialog.Builder(this)
+                .setTitle("Clear saved reports?").setNegativeButton("Cancel",null)
+                .setPositiveButton("Clear",(dd,ww)->getPreferences(MODE_PRIVATE).edit().remove("auto_reports").apply()).show()).show();
+    }
+    private void requestAutoCamera(){
+        if(checkSelfPermission(Manifest.permission.CAMERA)!=PackageManager.PERMISSION_GRANTED){
+            requestPermissions(new String[]{Manifest.permission.CAMERA},AUTO_CAMERA);return;
+        }
+        startAutoCamera();
+    }
+    private void startAutoCamera(){
+        cancelAuto();stopSource();lastAuto=null;
+        final int id=autoGeneration;final AutoAnalyzer analyzer=new AutoAnalyzer();
+        autoStatus.setText("Live scan • hold the entire machine in view for 15 seconds");
+        autoResult.setText("Measuring visible motion. No automatic release cue in this mode.");
+        autoPreview.setVisibility(View.VISIBLE);
+        autoCamera=new FrameSource.Camera(this,new FrameSource.Listener(){
+            double start=Double.NaN;int n;boolean done;
+            public void frame(Bitmap bitmap,double seconds,long received,long exposure){
+                if(done){bitmap.recycle();return;}
+                if(!Double.isFinite(start))start=seconds;
+                double elapsed=seconds-start;
+                try{
+                    if(bitmap.getWidth()>=bitmap.getHeight())return;
+                    Bitmap scaled=Bitmap.createScaledBitmap(bitmap,AutoAnalyzer.W,AutoAnalyzer.H,true);
+                    int[] pixels=new int[AutoAnalyzer.W*AutoAnalyzer.H];scaled.getPixels(pixels,0,AutoAnalyzer.W,0,0,AutoAnalyzer.W,AutoAnalyzer.H);
+                    if(scaled!=bitmap)scaled.recycle();
+                    analyzer.add(pixels,elapsed);n++;
+                    if(n%10==1){
+                        Bitmap thumb=Bitmap.createScaledBitmap(bitmap,180,320,true);
+                        if(thumb==bitmap)thumb=bitmap.copy(Bitmap.Config.ARGB_8888,false);
+                        final Bitmap preview=thumb;
+                        ui.post(()->{if(id==autoGeneration){autoPreview.setImageBitmap(preview);autoStatus.setText("Live scan • "+fmt(Math.min(elapsed,15),1)+" / 15 s");}else preview.recycle();});
+                    }
+                    if(elapsed>=15){
+                        done=true;AutoAnalyzer.Result result=analyzer.finish();
+                        ui.post(()->{if(id==autoGeneration){if(autoCamera!=null){autoCamera.close();autoCamera=null;}showAutoResult(result,"Live scan");}});
+                    }
+                }finally{bitmap.recycle();}
+            }
+            public void message(String message){
+                ui.post(()->{if(id==autoGeneration){cancelAuto();autoStatus.setText("Camera unavailable");autoResult.setText(message);}});
+            }
+        });autoCamera.start();
     }
     private void chooseVideo(){Intent i=new Intent(Intent.ACTION_OPEN_DOCUMENT);i.setType("video/*");i.addCategory(Intent.CATEGORY_OPENABLE);startActivityForResult(i,OPEN);}
     @Override protected void onActivityResult(int request,int result,Intent data){
@@ -244,6 +306,7 @@ public final class MainActivity extends Activity {
     }
     @Override public void onRequestPermissionsResult(int request,String[] permissions,int[] results){
         super.onRequestPermissionsResult(request,permissions,results);
+        if(request==AUTO_CAMERA){if(results.length>0&&results[0]==PackageManager.PERMISSION_GRANTED)startAutoCamera();else autoStatus.setText("Camera permission denied. Video analysis remains available.");return;}
         if(request==CAMERA&&results.length>0&&results[0]==PackageManager.PERMISSION_GRANTED)startCamera();
         else if(request==CAMERA)setStatus("Camera permission denied. Video import remains available.");
     }
@@ -474,7 +537,7 @@ public final class MainActivity extends Activity {
     }
     private static double number(EditText e){try{double n=Double.parseDouble(e.getText().toString());return Double.isFinite(n)&&n>=0?n:Double.NaN;}catch(Exception ex){return Double.NaN;}}
     private static String fmt(double value,int digits){return String.format(Locale.US,"%."+digits+"f",value);}
-    @Override protected void onPause(){super.onPause();if(video!=null){video.pause();playButton.setText("Play / track");}if(live){stopSource();source.setText("CAMERA STOPPED");setStatus("Open camera again to resume.");}if(demo)frozen=true;}
+    @Override protected void onPause(){super.onPause();if(autoCamera!=null)cancelAuto();if(video!=null){video.pause();playButton.setText("Play / track");}if(live){stopSource();source.setText("CAMERA STOPPED");setStatus("Open camera again to resume.");}if(demo)frozen=true;}
     @Override protected void onDestroy(){cancelAuto();stopSource();if(image!=null)image.recycle();if(tone!=null)tone.release();super.onDestroy();}
     private final class WheelView extends View {
         private final Paint paint=new Paint(Paint.ANTI_ALIAS_FLAG|Paint.FILTER_BITMAP_FLAG);
