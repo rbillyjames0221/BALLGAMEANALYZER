@@ -9,7 +9,7 @@ Download the signed debug APK from [GitHub Actions](../../actions) after a succe
 ## Quick start
 
 1. Record the wheel with a fixed camera. Prefer a well-lit, unobstructed view that shows the pressing hand, release, wheel contact and final outcome. At least 60 fps is preferable; actual presentation timestamps are used, not nominal FPS.
-2. Import an H.264 MP4. The first decoded frame pauses. Tap **Calibrate**, then select the center, two wheel ring axis endpoints, drop contact point and a unique moving jackpot marker. The axes define an affine ellipse; a tilted or perspective-distorted view may require a better camera angle. Select a distinctive part of the marker at the radius of the prize-hole centers. The ring must remain visible and fixed in the frame.
+2. Import an H.264 MP4. The first decoded frame pauses. Tap **Calibrate**, select four physical cardinal points on the same outer hole-center ring (right, near, left, far), the fixed drop point, the center of the target hole, and a distinctive rotating detail such as the red jackpot rim. Choose two widely separated stationary cabinet details for approximate stabilization, or skip anchors if the camera is fixed. The target and drop must be on the same physical ring.
 3. Tap **Play / track** and inspect RPM, match quality and fit residual. Pause or advance one decoded frame at a time. Mark **press**, optionally **release**, and **contact** on the frames showing those events. Repeat for at least three different trials; a larger independent sample is better. Mark an observed outcome after contact. The app estimates the mean and sample standard deviation of the press-to-contact duration. Rewind retains wheel calibration; importing a new recording requires calibration again. Trial durations are saved across sessions; clear them when switching machines.
 4. Enter the hole half-angle in degrees and, optionally, measured reaction lead and additional camera/cue lag. Delay uncertainty should include frame quantization and observed variation. If the fit is stable the app reports an estimated timing offset, model uncertainty and window. The overlay marks the drop point (DROP), tracked jackpot (JP), and estimated cue alignment (CUE). These are **not** calibrated probabilities of success.
 5. Optionally use **Track ball (beta)** on a frame with the ball visible. Select its center then edge. Resume tracking to view a short path and image-space speed in pixels/second. It is appearance-based and can lose the ball after rapid movement, bouncing or occlusion; it is not used to control a timing cue.
@@ -19,7 +19,7 @@ Download the signed debug APK from [GitHub Actions](../../actions) after a succe
 ## Implementation
 
 - Native Java Android application, no internet permission and no third-party runtime dependencies.
-- Software-friendly wheel calibration with a two-axis affine ellipse.
+- Four-point projective wheel calibration, independent target and marker radii, marker-to-hole angular offset, and optional two-anchor camera stabilization.
 - Rotating RGB patch search over 360 angular bins; ambiguity and appearance error lower match quality.
 - Actual MediaCodec presentation timestamps from recordings; Camera2 exposure timestamps where the camera provides a comparable clock.
 - Rolling phase-unwrapped least-squares angular velocity fit, residual and velocity-error estimates.
@@ -27,7 +27,7 @@ Download the signed debug APK from [GitHub Actions](../../actions) after a succe
 - Manual trial annotations and CSV export; optional live cue and separate experimental ball appearance tracker.
 - Demo generator and standalone synthetic math tests.
 
-Constant-speed model: with signed angular velocity omega, marker phase theta, target phase alpha, projected contact occurs when theta + omega*(wait + press_to_contact + reaction + frame_age) equals alpha modulo 2*pi. Timing variance, marker ambiguity, perspective distortion, wheel acceleration, occlusion, hidden electronics, bouncing and camera latency may make the projection wrong. Motion that advances more than half a revolution between samples is not recoverable from phase unwrapping. The confidence indicator measures appearance separation/fit quality rather than probability of entering a slot. An actual video is necessary to validate this app, and real machine footage has not been supplied.
+Constant-speed model: with signed angular velocity omega, marker phase theta, target phase alpha, projected contact occurs when theta + omega*(wait + press_to_contact + reaction + frame_age) equals alpha modulo 2*pi. Timing variance, marker ambiguity, perspective distortion, wheel acceleration, occlusion, hidden electronics, bouncing and camera latency may make the projection wrong. Motion that advances more than half a revolution between samples is not recoverable from phase unwrapping. The confidence indicator measures appearance separation/fit quality rather than probability of entering a slot. One real successful round has been inspected manually; see [reference trial](docs/reference-trial.md). Independent recordings and physical Android device validation remain required.
 
 ## Build
 
@@ -46,3 +46,7 @@ The direct build creates and validates a locally signed debug APK at `build/outp
 ## Validation
 
 Synthetic tests cover forward/reverse phase wrapping, timing projection, camera and reaction latency, delay dispersion, marker ambiguity, tracking gaps, wheel basis, experimental ball tracking/disappearance and trial statistics. This is a prototype; compatibility with a particular physical Android camera, video decoder, or actual prize machine must be tested on-device.
+
+## Version 0.2.0
+
+Reference trial is available in-app. Perspective calibration and two-anchor similarity stabilization are experimental; automatic wheel recognition and general 3D camera pose estimation are not implemented. The target can be on an inner or outer ring, but only one target is tracked per calibration. Ball tracking remains appearance-based and independent of the timing estimate. Recalibrate after major camera motion. The original video is not published in this public repository.

@@ -23,6 +23,12 @@ public final class MotionTest{
         check(stale.add(2,2,.9)==null,"tracking gap resets fit");
         Motion.Wheel w=new Motion.Wheel(.5,.5,.36,.06,-.02,.22);
         check(Math.abs(Motion.signed(w.angle(w.x(1.3,1),w.y(1.3,1))-1.3))<1e-8,"affine ellipse inverse");
+        Motion.Wheel projective=Motion.Wheel.projective(new float[]{.82f,.60f},new float[]{.50f,.88f},new float[]{.18f,.60f},new float[]{.50f,.35f});
+        for(double a=0;a<Motion.TAU;a+=.2){
+            double x=projective.x(a,.62),y=projective.y(a,.62);
+            if(Math.abs(Motion.signed(projective.angle(x,y)-a))>1e-8||Math.abs(projective.radius(x,y)-.62)>1e-8)throw new AssertionError("projective inner ring round trip");
+        }
+        check(true,"projective perspective and inner ring round trip");
         Motion.Pixels first=ring(w,.9,false),next=ring(w,2.0,false),ambiguous=ring(w,2.0,true);
         Motion.Tracker tracker=new Motion.Tracker(w,first,.9);
         Motion.Match m=tracker.detect(next);

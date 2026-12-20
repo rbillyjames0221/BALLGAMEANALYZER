@@ -38,6 +38,9 @@ public final class MainActivity extends Activity {
     private Bitmap image;
     private Motion.Wheel wheel;
     private Motion.Tracker tracker;
+    private Motion.Stabilizer stabilizer;
+    private double targetRadius=1,dropRadius=1,markerOffset=0;
+    private boolean stableFrame=true;
     private Motion.BallTracker ballTracker;
     private Motion.BallMatch ballMatch;
     private float ballX,ballY;
@@ -100,6 +103,7 @@ public final class MainActivity extends Activity {
         viewport=new WheelView();preview.addView(viewport,new LinearLayout.LayoutParams(-1,dp(310)));
         frameText=label("No frame",12,MUTED);preview.addView(frameText);
         addRow(preview,button("Calibrate",this::startCalibration,true),button("Cancel / reset",this::resetCalibration,false));
+        addRow(preview,button("Skip anchors",this::skipAnchors,false),button("Reference trial",this::referenceTrial,false));
         playButton=button("Play / track",this::togglePlay,true);
         addRow(preview,playButton,button("Next frame",this::stepFrame,false),button("Rewind",this::rewind,false));
         addRow(preview,button("Track ball (beta)",this::calibrateBall,false),button("Clear ball",this::clearBall,false));
@@ -148,7 +152,8 @@ public final class MainActivity extends Activity {
     private void resetSource(boolean keep){
         cueAngle=Double.NaN;
         stopSource();clearBall();sessionNo++;press=release=Double.NaN;awaitingOutcome=false;markerAngle=Double.NaN;timestamp=0;
-        if(!keep){wheel=null;tracker=null;sourceWidth=0;sourceHeight=0;taps.clear();calStage=-1;}
+        if(!keep){wheel=null;tracker=null;stabilizer=null;targetRadius=dropRadius=1;markerOffset=0;sourceWidth=0;sourceHeight=0;taps.clear();calStage=-1;}else if(stabilizer!=null)stabilizer.reset();
+        stableFrame=true;
         if(image!=null){image.recycle();image=null;}viewport.invalidate();
         updateMetrics(null,null,0);guide.setText(keep&&tracker!=null?"Calibration retained":"Calibrate wheel geometry");
     }
@@ -215,15 +220,15 @@ public final class MainActivity extends Activity {
         if(image==null){setStatus("Load a frame first.");return;}
         ballStage=-1;
         if(video!=null)video.pause();frozen=true;playButton.setText("Play / track");
-        taps.clear();calStage=0;wheel=null;tracker=null;estimator.clear();estimate=null;markerAngle=Double.NaN;previousWait=Double.NaN;instruction();viewport.invalidate();
+        taps.clear();calStage=0;wheel=null;tracker=null;stabilizer=null;stableFrame=true;targetRadius=dropRadius=1;markerOffset=0;estimator.clear();estimate=null;markerAngle=Double.NaN;previousWait=Double.NaN;instruction();viewport.invalidate();
     }
     private void resetCalibration(){
         cueAngle=Double.NaN;
-        taps.clear();calStage=-1;ballStage=-1;wheel=null;tracker=null;estimator.clear();estimate=null;markerAngle=Double.NaN;previousWait=Double.NaN;
+        taps.clear();calStage=-1;ballStage=-1;wheel=null;tracker=null;stabilizer=null;stableFrame=true;estimator.clear();estimate=null;markerAngle=Double.NaN;previousWait=Double.NaN;
         frozen=false;guide.setText("Calibration cleared");updateMetrics(null,null,0);viewport.invalidate();
     }
     private void instruction(){
-        String[] names={"1/5  Tap center of the rotating wheel","2/5  Tap hole-center ring at the rightmost axis","3/5  Tap hole-center ring at the bottom axis","4/5  Tap where the falling ball reaches the ring","5/5  Tap the center of a distinct jackpot marker"};
+        String[] names={"1/9  Tap RIGHT cardinal point on outer hole-center ring","2/9  Tap NEAR cardinal point on same ring","3/9  Tap LEFT cardinal point on same ring","4/9  Tap FAR cardinal point on same ring","5/9  Tap fixed ball contact point","6/9  Tap center of target prize hole","7/9  Tap distinctive moving detail (red jackpot rim)","8/9  Tap stationary cabinet detail A","9/9  Tap distant stationary cabinet detail B"};
         guide.setText(names[calStage]);setStatus("Select accurately on the frozen image. Keep camera fixed after calibration.");
     }
     private void tap(float x,float y){
@@ -238,21 +243,39 @@ public final class MainActivity extends Activity {
         }
         if(calStage<0)return;
         taps.add(new float[]{x,y});calStage++;
-        if(calStage==3){
-            float[] c=taps.get(0),a=taps.get(1),b=taps.get(2);
-            try{wheel=new Motion.Wheel(c[0],c[1],a[0]-c[0],a[1]-c[1],b[0]-c[0],b[1]-c[1]);}
-            catch(Exception e){taps.clear();calStage=0;guide.setText("Invalid axes: start over");setStatus(e.getMessage());viewport.invalidate();return;}
+        try{
+            if(calStage==4)wheel=Motion.Wheel.projective(taps.get(0),taps.get(1),taps.get(2),taps.get(3));
+            if(calStage==5){dropAngle=wheel.angle(x,y);dropRadius=wheel.radius(x,y);if(!Double.isFinite(dropRadius)||dropRadius<.12||dropRadius>1.25)throw new IllegalArgumentException("Select contact on the prize ring.");}
+            if(calStage==6){markerAngle=wheel.angle(x,y);targetRadius=wheel.radius(x,y);if(!Double.isFinite(targetRadius)||Math.abs(targetRadius-dropRadius)>.16)throw new IllegalArgumentException("Target and drop must be on the same physical ring.");}
+            if(calStage==7){
+                double angle=wheel.angle(x,y),radius=wheel.radius(x,y);
+                markerOffset=Motion.signed(markerAngle-angle);
+                tracker=new Motion.Tracker(wheel,pixels(image),angle,radius);
+                sourceWidth=image.getWidth();sourceHeight=image.getHeight();
+            }
+            if(calStage==9){stabilizer=new Motion.Stabilizer(pixels(image),taps.get(7),taps.get(8));finishCalibration();return;}
+            instruction();
+        }catch(Exception e){
+            if(calStage==4){taps.clear();calStage=0;wheel=null;}
+            else if(calStage==9){while(taps.size()>7)taps.remove(taps.size()-1);calStage=7;}
+            else{taps.remove(taps.size()-1);calStage--;}
+            instruction();setStatus(e.getMessage());
         }
-        if(calStage==4)dropAngle=wheel.angle(x,y);
-        if(calStage==5){
-            try{
-                markerAngle=wheel.angle(x,y);tracker=new Motion.Tracker(wheel,pixels(image),markerAngle);sourceWidth=image.getWidth();sourceHeight=image.getHeight();
-                calStage=-1;guide.setText("Calibrated  •  fixed camera recommended");
-                setStatus("Resume playback/tracking. Distinct marker colors and a clear wheel improve accuracy.");
-                playButton.setText("Resume tracking");
-            }catch(Exception e){taps.remove(taps.size()-1);calStage=4;setStatus(e.getMessage());}
-        }else instruction();
         viewport.invalidate();
+    }
+    private void finishCalibration(){
+        calStage=-1;guide.setText(stabilizer==null?"Calibrated • fixed camera only":"Calibrated • two cabinet anchors");
+        setStatus("Resume playback. Tracking quality and uncertainty are estimates, not win probability.");
+        playButton.setText("Resume tracking");viewport.invalidate();
+    }
+    private void skipAnchors(){
+        if(calStage!=7&&calStage!=8){setStatus("Complete the seven wheel calibration points first.");return;}
+        stabilizer=null;finishCalibration();
+    }
+    private void referenceTrial(){
+        new android.app.AlertDialog.Builder(this).setTitle("Observed reference recording")
+            .setMessage("30 FPS, 255 frames, 8.50 s. Finger contact: frame 198 (6.60 s). Clearly descending ball: frame 213 (7.10 s). Ball above jackpot: frame 225 (7.50 s). Jackpot region illuminates: frame 226 (7.53 s). Approximate visual interval: 933 ms; actual switch time unknown. One round does not establish repeatability. Reference values are not imported as validated calibration.")
+            .setPositiveButton("OK",null).show();
     }
     private void calibrateBall(){
         if(image==null||calStage>=0){setStatus("Load a frame and finish wheel calibration first.");return;}
@@ -297,7 +320,15 @@ public final class MainActivity extends Activity {
             if(sourceWidth!=0&&(sourceWidth!=b.getWidth()||sourceHeight!=b.getHeight())){
                 resetCalibration();setStatus("Frame dimensions changed: calibrate again.");
             }else{
-                m=tracker.detect(framePixels);markerAngle=m.quality>=.25?m.angle:Double.NaN;
+                stableFrame=stabilizer==null||stabilizer.update(framePixels);
+                if(!stableFrame){
+                    estimator.clear();estimate=null;markerAngle=Double.NaN;previousWait=Double.NaN;
+                    updateMetrics(null,null,age);setStatus("Cabinet anchor lost; hold still or recalibrate.");viewport.invalidate();return;
+                }
+                Motion.Match raw=tracker.detect(stabilizer==null?framePixels:stabilizer.corrected(framePixels));
+                m=new Motion.Match(Motion.wrap(raw.angle+markerOffset),raw.quality,raw.error);
+                markerAngle=m.quality>=.25?m.angle:Double.NaN;
+                if(live&&knownLatency)age=(SystemClock.elapsedRealtimeNanos()-exposure)/1e9;
                 estimate=estimator.add(t,m.angle,m.quality);
                 double delay=number(delayInput)/1000,sd=Math.max(.001,number(deviationInput)/1000),reaction=number(reactionInput)/1000,extra=number(extraInput)/1000,half=Math.toRadians(number(widthInput));
                 if(!Double.isFinite(delay)||!Double.isFinite(sd)||!Double.isFinite(reaction)||!Double.isFinite(extra)||!Double.isFinite(half)||delay<=0||half>Math.PI/2)prediction=null;
@@ -332,7 +363,7 @@ public final class MainActivity extends Activity {
         }
     }
     private void maybeCue(Motion.Prediction p){
-        if(!live||!cuesArmed||p==null||!p.usable||delays.count()<3||number(deviationInput)/1000+1e-6<Math.max(.001,delays.std())||Math.abs(number(delayInput)/1000-delays.mean())>.002){previousWait=Double.NaN;return;}
+        if(!live||!cuesArmed||!stableFrame||p==null||!p.usable||delays.count()<3||number(deviationInput)/1000+1e-6<Math.max(.001,delays.std())||Math.abs(number(delayInput)/1000-delays.mean())>.002){previousWait=Double.NaN;return;}
         long now=SystemClock.elapsedRealtimeNanos();
         // Frame-discrete cue at entry of the estimated timing window. No automatic machine input.
         double threshold=Math.min(.05,p.halfWindow);
@@ -392,12 +423,12 @@ public final class MainActivity extends Activity {
             float s=Math.min((float)getWidth()/image.getWidth(),(float)getHeight()/image.getHeight()),w=image.getWidth()*s,h=image.getHeight()*s;
             bounds.set((getWidth()-w)/2,(getHeight()-h)/2,(getWidth()+w)/2,(getHeight()+h)/2);
             c.drawBitmap(image,null,bounds,paint);
-            if(wheel!=null){
-                Path path=new Path();for(int i=0;i<=180;i++){double a=Motion.TAU*i/180;float x=X(wheel.x(a,1)),y=Y(wheel.y(a,1));if(i==0)path.moveTo(x,y);else path.lineTo(x,y);}path.close();
+            if(wheel!=null&&stableFrame){
+                Path path=new Path();for(int i=0;i<=180;i++){double a=Motion.TAU*i/180;float x=WX(wheel.x(a,targetRadius),wheel.y(a,targetRadius)),y=WY(wheel.x(a,targetRadius),wheel.y(a,targetRadius));if(i==0)path.moveTo(x,y);else path.lineTo(x,y);}path.close();
                 paint.setStyle(Paint.Style.STROKE);paint.setStrokeWidth(dp(2));paint.setColor(MINT);c.drawPath(path,paint);paint.setStyle(Paint.Style.FILL);
-                if(calStage<0||calStage>=4)dot(c,wheel.x(dropAngle,1),wheel.y(dropAngle,1),GOLD,"DROP");
-                if(Double.isFinite(markerAngle))dot(c,wheel.x(markerAngle,1),wheel.y(markerAngle,1),MINT,"JP");
-                if(Double.isFinite(cueAngle))dot(c,wheel.x(cueAngle,1),wheel.y(cueAngle,1),cueAngleUsable?0xffc6a4ff:MUTED,"CUE");
+                if(calStage<0||calStage>=5)wheelDot(c,dropAngle,dropRadius,GOLD,"DROP");
+                if(Double.isFinite(markerAngle))wheelDot(c,markerAngle,targetRadius,MINT,"JP");
+                if(Double.isFinite(cueAngle))wheelDot(c,cueAngle,targetRadius,cueAngleUsable?0xffc6a4ff:MUTED,"CUE");
             }
             if(ballStage==1)dot(c,ballX,ballY,INK,"BALL");
             if(ballMatch!=null&&ballMatch.quality>=.35){
@@ -407,6 +438,12 @@ public final class MainActivity extends Activity {
                 dot(c,ballMatch.x,ballMatch.y,0xff82b8ff,"BALL");
             }
             if(calStage>=0)for(int i=0;i<taps.size();i++)dot(c,taps.get(i)[0],taps.get(i)[1],INK,Integer.toString(i+1));
+        }
+        private float WX(double x,double y){return X(stabilizer==null?x:stabilizer.x(x,y));}
+        private float WY(double x,double y){return Y(stabilizer==null?y:stabilizer.y(x,y));}
+        private void wheelDot(Canvas c,double angle,double radius,int color,String label){
+            double x=wheel.x(angle,radius),y=wheel.y(angle,radius);
+            dot(c,stabilizer==null?x:stabilizer.x(x,y),stabilizer==null?y:stabilizer.y(x,y),color,label);
         }
         private float X(double x){return bounds.left+(float)x*bounds.width();}
         private float Y(double y){return bounds.top+(float)y*bounds.height();}
